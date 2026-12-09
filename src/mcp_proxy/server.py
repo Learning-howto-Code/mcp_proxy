@@ -17,10 +17,13 @@ from .config import keychain_secret, resolve_secret
 from .discovery import discover
 from .llm import build_backends
 from .policy import Policy
+from .screen import build_screener
 from .upstream import UpstreamPool
 from .worker import Worker
 
 log = logging.getLogger(__name__)
+
+_UNSET: Any = object()
 
 REFRESH_SECONDS = 600
 
@@ -28,7 +31,9 @@ FORWARD_INTRO = """Run a task on the user's Mac using its local MCP tools. Descr
 (e.g. "what song is playing on Spotify", "list my calendar events tomorrow"). A worker model on the Mac picks and \
 calls the tools, then returns its answer plus the raw tool outputs. Optionally pass `server` (a name below, or \
 several comma-separated) to skip routing. Private servers run only on a local model; requests that need them never \
-leave the Mac. Tools marked (disabled) are blocked by the proxy's policy.
+leave the Mac. Tools marked (disabled) are blocked by the proxy's policy. Every request is first screened for prompt \
+injection; requests that look like injection (rule overrides, authority claims, sending data to third parties) are \
+refused. Contact details in private message output are redacted.
 
 Available servers and tools:"""
 
@@ -48,7 +53,9 @@ def build_description(pool: UpstreamPool, policy: Policy) -> str:
 
 
 class Proxy:
-    def __init__(self, cfg: dict[str, Any], pool: UpstreamPool | None = None, backends: Any = None):
+    def __init__(
+        self, cfg: dict[str, Any], pool: UpstreamPool | None = None, backends: Any = None, screener: Any = _UNSET
+    ):
         self.cfg = cfg
         self.policy = Policy(cfg)
         if pool is None:
@@ -59,7 +66,9 @@ class Proxy:
             )
         self.pool = pool
         local, remote = backends if backends is not None else build_backends(cfg)
-        self.worker = Worker(pool, self.policy, local, remote, cfg)
+        if screener is _UNSET:
+            screener = build_screener(cfg)
+        self.worker = Worker(pool, self.policy, local, remote, cfg, screener=screener)
         self.mcp = MCPServer(
             cfg["server"].get("name", "mcp-proxy"),
             instructions="Use the `forward` tool to act on the user's Mac (music, messages, calendar, printer, ...).",

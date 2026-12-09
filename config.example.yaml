@@ -17,8 +17,21 @@ discovery:
   extra_servers: {}    # same shape as Claude's "mcpServers"
   extra_path: []       # extra dirs to put on PATH for stdio servers
 
+screening:
+  # Every forward request is checked for prompt injection on Hack Club AI first (uses the hackclub key below).
+  # The request text is sent to Hack Club, even for private servers. Fails closed: no key, an error or an
+  # unclear verdict blocks the request.
+  model: openai/gpt-oss-safeguard-20b
+  timeout: 30
+
+redact:
+  # Servers whose tool output has phone numbers, emails, addresses, SSNs, card numbers and 2FA codes blanked
+  # before the worker model or the caller sees them. mac-messages is always included.
+  servers: [mac-messages]
+
 routing:
   # Globs on server name. Private servers run only on local Ollama; the request is routed locally too.
+  # mac-messages is always private (hard-coded), whatever this section says.
   private: [mac-messages, apple-calendar, "imessage*", "*mail*", "*contacts*"]
   public: ["spotify*", music-vibes, bambu-printer]
   default: private     # servers not listed above

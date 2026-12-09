@@ -9,6 +9,7 @@ picks the tools, calls them, and returns its answer along with the raw tool outp
 ```
 cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ mcp_proxy (127.0.0.1:8765/mcp)
                                                          │  forward(request)
+                                                         ├─ injection screen (Hack Club, gpt-oss-safeguard-20b)
                                                          ├─ router (local Ollama) picks servers
                                                          ├─ private servers → Ollama worker (qwen3.5:4b, on-device)
                                                          └─ public servers  → Hack Club AI worker
@@ -28,11 +29,25 @@ The first source that defines a server name wins:
 
 Run `python -m mcp_proxy list` to see what was found and whether each server connected.
 
+## Injection screening
+
+Every `forward` request is checked by `openai/gpt-oss-safeguard-20b` on Hack Club AI before routing or any tool
+call. The policy (`INJECTION_POLICY` in `src/mcp_proxy/screen.py`) flags rule overrides, fake authority claims,
+requests for secrets, sending data to third parties, bulk deletes and hidden/encoded instructions.
+
+- Flagged requests are refused with the classifier's reason.
+- It fails closed. With no Hack Club key, a Hack Club error, or an unclear verdict, the request is refused.
+  With `backends.hackclub.enabled: false` the key is still used for screening; without a key nothing runs.
+- The request text goes to Hack Club for every request, including ones about messages or the calendar.
+  Tool outputs never do for private servers.
+
 ## Privacy routing
 
 - **Private** servers (`mac-messages`, `apple-calendar`, and any server not listed) run only on local Ollama.
+  `mac-messages` is pinned to Ollama in code (`ALWAYS_LOCAL` in `config.py`); config cannot make it public.
+- `mac-messages` output has phone numbers, emails, street addresses, SSNs, card numbers and 2FA codes replaced
+  with `[phone]`, `[email]`, etc. before the worker model or the caller sees it (`redact.servers` adds more servers).
 - **Public** servers (`spotify*`, `music-vibes`, `bambu-printer`) run on Hack Club AI.
-- The local model picks the servers first, so the request text never leaves the Mac before that decision.
 - If a request needs any private server, the whole request runs locally.
 - The Hack Club model is only given public servers' tools. This is enforced in code.
 - Private backends must use a localhost URL. Ollama `-cloud` models are refused.

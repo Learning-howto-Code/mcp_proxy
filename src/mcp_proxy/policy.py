@@ -5,6 +5,8 @@ from __future__ import annotations
 from fnmatch import fnmatchcase
 from typing import Any, Literal
 
+from .config import ALWAYS_LOCAL
+
 Privacy = Literal["private", "public"]
 
 
@@ -23,14 +25,21 @@ class Policy:
         tools = cfg.get("tools", {})
         self.deny = list(tools.get("deny") or [])
         self.allow = list(tools.get("allow") or [])
+        self.redact = list((cfg.get("redact") or {}).get("servers") or []) + ALWAYS_LOCAL
+
+    def always_local(self, server: str) -> bool:
+        return _match(server, ALWAYS_LOCAL)
 
     def privacy(self, server: str) -> Privacy:
-        # Private wins if a server matches both lists.
-        if _match(server, self.private):
+        # ALWAYS_LOCAL beats config; then private wins if a server matches both lists.
+        if self.always_local(server) or _match(server, self.private):
             return "private"
         if _match(server, self.public):
             return "public"
         return self.default
+
+    def redacts(self, server: str) -> bool:
+        return _match(server, self.redact)
 
     def tool_allowed(self, server: str, tool: str) -> bool:
         qualified = f"{server}__{tool}"

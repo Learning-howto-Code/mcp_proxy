@@ -42,6 +42,9 @@ DEFAULT_DENY = [
     "bambu-printer__*_edit_model",
 ]
 
+# Servers that always run on local Ollama and whose output is always redacted. Config cannot change this.
+ALWAYS_LOCAL = ["mac-messages"]
+
 DEFAULTS: dict[str, Any] = {
     "server": {"host": "127.0.0.1", "port": 8765, "path": "/mcp", "name": "mcp-proxy"},
     "auth": {"token_env": "MCP_PROXY_TOKEN", "keychain_service": "mcp-proxy-token"},
@@ -74,6 +77,11 @@ DEFAULTS: dict[str, Any] = {
             "timeout": 120,
         },
     },
+    # Every `forward` request is screened for prompt injection on Hack Club AI before anything else runs.
+    # Uses the hackclub base_url and key. Fails closed: no key, an error or an unclear verdict blocks the request.
+    "screening": {"model": "openai/gpt-oss-safeguard-20b", "timeout": 30},
+    # Servers whose tool output has contact details redacted (ALWAYS_LOCAL servers are always included).
+    "redact": {"servers": ["mac-messages"]},
     "worker": {
         "max_steps": 8,
         "tool_timeout": 60,

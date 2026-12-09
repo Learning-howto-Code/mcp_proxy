@@ -10,6 +10,8 @@ from typing import Any
 
 from .llm import BackendError, ChatBackend
 from .policy import Policy
+from .redact import redact
+from .screen import Screener
 from .upstream import ToolInfo, UpstreamPool
 
 log = logging.getLogger(__name__)
@@ -94,8 +96,10 @@ class Worker:
         local: ChatBackend,
         remote: ChatBackend | None,
         cfg: dict[str, Any],
+        screener: Screener | None = None,
     ):
         self.pool = pool
+        self.screener = screener
         self.policy = policy
         self.local = local
         self.remote = remote
@@ -138,6 +142,19 @@ class Worker:
     # ---- main entry ----------------------------------------------------
 
     async def run(self, request: str, server_hint: str | list[str] | None = None) -> ForwardResult:
+        # Injection screen runs first; nothing else happens unless it clearly passes (fail closed).
+        if self.screener is None:
+            return ForwardResult(
+                answer="Request blocked: injection screening is unavailable (no Hack Club AI key).",
+                backend="screen", model="-", servers=[],
+            )
+        verdict = await self.screener.check(request, server_hint)
+        if not verdict.allowed:
+            return ForwardResult(
+                answer=f"Request blocked by the prompt-injection screen: {verdict.reason}",
+                backend="screen", model=self.screener.model, servers=[],
+            )
+
         notes: list[str] = []
         known = list(self.pool.upstreams)
         if server_hint:
@@ -180,6 +197,10 @@ class Worker:
         return result
 
     async def _loop(self, backend: ChatBackend, request: str, servers: list[str]) -> ForwardResult:
+        pinned = [s for s in servers if self.policy.always_local(s)]
+        if pinned and not backend.private:
+            raise RuntimeError(f"{', '.join(pinned)} must run on local Ollama, not {backend.name}")
+        redacting = any(self.policy.redacts(s) for s in servers)
         all_tools = self.pool.tools(servers)
         allowed = [t for t in all_tools if self.policy.tool_allowed(t.server, t.name)]
         disabled = [t.qualified for t in all_tools if t not in allowed]
@@ -211,6 +232,8 @@ class Worker:
                 else:
                     outcome = await self.pool.call(info.server, info.name, tc.arguments, self.tool_timeout)
                     out_text, is_err = outcome.text, outcome.is_error
+                    if self.policy.redacts(info.server):
+                        out_text = redact(out_text)  # before the model or the caller sees it
                 calls.append(CallRecord(tool=tc.name, arguments=tc.arguments, output=out_text, is_error=is_err))
                 messages.append(
                     {"role": "tool", "tool_call_id": tc.id, "content": out_text[: self.per_call * 2]}
@@ -219,6 +242,8 @@ class Worker:
             messages.append({"role": "user", "content": "Step limit reached. Give your final answer now from what you have."})
             answer = (await backend.chat_with_retry(messages)).content
 
+        if redacting:
+            answer = redact(answer)
         return ForwardResult(answer=answer, backend=backend.name, model=backend.model, servers=servers, calls=calls)
 
 
