@@ -89,6 +89,26 @@ DEFAULTS: dict[str, Any] = {
         "max_output_chars_per_call": 4000,
         "max_output_chars_total": 20000,
     },
+    # Shared memory library: memory_post / memory_recall / memory_read tools, filed by a librarian model.
+    "memory": {
+        "enabled": True,
+        "path": "~/memory-library",
+        "inbox_scan_seconds": 60,
+        "librarian": {
+            "backend": "ollama",  # "hackclub" sends posted notes to Hack Club AI
+            "model": None,  # defaults to the backend's model
+            "max_attempts": 3,
+            "max_note_chars": 16000,
+            "context_chars": 8000,
+        },
+        "recall": {"max_files": 6, "max_chars": 12000},
+        "git": {
+            "remote": "origin",
+            "branch": "main",
+            "author_name": "Librarian",
+            "author_email": "librarian@mcp-proxy.local",
+        },
+    },
 }
 
 

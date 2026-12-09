@@ -60,3 +60,22 @@ worker:
   connect_timeout: 45
   max_output_chars_per_call: 4000
   max_output_chars_total: 20000
+
+memory:
+  # Shared memory library: agents call memory_post / memory_recall / memory_read; a librarian model files posts
+  # into Markdown topic files. The folder is a git repo that `mcp-proxy memory sync` pushes nightly.
+  enabled: true
+  path: ~/memory-library
+  inbox_scan_seconds: 60     # how often the server re-checks the inbox for posts it could not file yet
+  librarian:
+    backend: ollama          # ollama keeps posts on this Mac; hackclub sends them to Hack Club AI
+    model: null              # defaults to the backend's model; a bigger local model files more reliably
+    max_attempts: 3          # unusable replies before a post moves to _inbox/failed/
+  recall:
+    max_files: 6
+    max_chars: 12000
+  git:
+    remote: origin
+    branch: main
+    author_name: Librarian
+    author_email: librarian@mcp-proxy.local

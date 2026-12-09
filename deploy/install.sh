@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
-# Install (or reinstall) the proxy as a launchd user agent.
+# Install (or reinstall) the proxy and the nightly memory sync as launchd user agents.
+# Sync time defaults to 03:15; override with MEMORY_SYNC_HOUR / MEMORY_SYNC_MINUTE.
 set -euo pipefail
 PROJECT="$(cd "$(dirname "$0")/.." && pwd)"
-TARGET="$HOME/Library/LaunchAgents/com.mcp-proxy.plist"
-mkdir -p "$HOME/Library/Logs/mcp-proxy" "$HOME/Library/LaunchAgents"
-sed -e "s#__PROJECT__#$PROJECT#g" -e "s#__HOME__#$HOME#g" "$PROJECT/deploy/com.mcp-proxy.plist" > "$TARGET"
-launchctl bootout "gui/$(id -u)" "$TARGET" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$TARGET"
-echo "Loaded $TARGET; logs in ~/Library/Logs/mcp-proxy/proxy.log"
+AGENTS="$HOME/Library/LaunchAgents"
+HOUR="${MEMORY_SYNC_HOUR:-3}"
+MINUTE="${MEMORY_SYNC_MINUTE:-15}"
+mkdir -p "$HOME/Library/Logs/mcp-proxy" "$AGENTS"
+
+for name in com.mcp-proxy com.mcp-proxy.memory-sync; do
+  target="$AGENTS/$name.plist"
+  sed -e "s#__PROJECT__#$PROJECT#g" -e "s#__HOME__#$HOME#g" \
+      -e "s#__HOUR__#$HOUR#g" -e "s#__MINUTE__#$MINUTE#g" \
+      "$PROJECT/deploy/$name.plist" > "$target"
+  launchctl bootout "gui/$(id -u)" "$target" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$target"
+  echo "Loaded $target"
+done
+printf 'Memory sync runs daily at %02d:%02d. Logs in ~/Library/Logs/mcp-proxy/\n' "$HOUR" "$MINUTE"
