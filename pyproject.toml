@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-proxy"
+version = "0.1.0"
+description = "Expose local MCP servers to remote agents through one natural-language `forward` tool"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3",
+    "httpx>=0.28",
+    "pyyaml>=6",
+    "uvicorn>=0.30",
+    "starlette>=0.40",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+mcp-proxy = "mcp_proxy.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]

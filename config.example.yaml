@@ -1,0 +1,49 @@
+# Copy to ~/.config/mcp-proxy/config.yaml. Every key is optional; omitted keys use the defaults in
+# src/mcp_proxy/config.py.
+
+server:
+  host: 127.0.0.1      # keep on localhost; Tailscale Funnel does the public exposure
+  port: 8765
+  path: /mcp
+
+auth:
+  token_env: MCP_PROXY_TOKEN          # env var checked first
+  keychain_service: mcp-proxy-token   # then this keychain item (auto-created on first `serve`)
+
+discovery:
+  # Read in order; the first source that defines a server name wins.
+  sources: [claude_code, claude_code_settings, claude_desktop, desktop_extensions]
+  exclude: []          # server names to skip
+  extra_servers: {}    # same shape as Claude's "mcpServers"
+  extra_path: []       # extra dirs to put on PATH for stdio servers
+
+routing:
+  # Globs on server name. Private servers run only on local Ollama; the request is routed locally too.
+  private: [mac-messages, apple-calendar, "imessage*", "*mail*", "*contacts*"]
+  public: ["spotify*", music-vibes, bambu-printer]
+  default: private     # servers not listed above
+
+tools:
+  # Globs on "<server>__<tool>", case-insensitive. `allow` overrides `deny`.
+  # Setting `deny` replaces the whole default list, so copy it from config.py if you only want to tweak it.
+  allow: []
+  # allow: ["mac-messages__tool_send_message"]
+
+backends:
+  ollama:
+    base_url: http://localhost:11434/v1
+    model: qwen3.5:4b  # must be a local model; "-cloud" models are refused
+    router_model: null # model that picks servers; defaults to `model`
+  hackclub:
+    enabled: true
+    base_url: https://ai.hackclub.com/proxy/v1
+    model: qwen/qwen4-35b-a3b
+    api_key_env: HCAI_KEY          # read from env or the project .env
+    keychain_service: mcp-proxy-hackclub
+
+worker:
+  max_steps: 8
+  tool_timeout: 60
+  connect_timeout: 45
+  max_output_chars_per_call: 4000
+  max_output_chars_total: 20000

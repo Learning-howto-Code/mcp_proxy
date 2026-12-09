@@ -1,0 +1,163 @@
+"""Proxy configuration: defaults merged with ~/.config/mcp-proxy/config.yaml."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+log = logging.getLogger(__name__)
+
+DEFAULT_CONFIG_PATH = Path(os.environ.get("MCP_PROXY_CONFIG", "~/.config/mcp-proxy/config.yaml")).expanduser()
+
+# Tools that send things, delete things, spend money or move hardware are off until allowed.
+# Patterns are case-insensitive globs matched against "<server>__<tool>".
+DEFAULT_DENY = [
+    "*__*send*",
+    "*__*delete*",
+    "*__*trash*",
+    "*__*remove*",
+    "*__*cancel*",
+    "*__*create_event*",
+    "*__*update_event*",
+    "*__*_setup",
+    "bambu-printer__start_print*",
+    "bambu-printer__print_*",
+    "bambu-printer__pause_print",
+    "bambu-printer__resume_print",
+    "bambu-printer__upload_*",
+    "bambu-printer__set_*",
+    "bambu-printer__skip_objects",
+    "bambu-printer__clear_hms_errors",
+    "bambu-printer__reread_ams_rfid",
+    "bambu-printer__x2d_native_control",
+    "bambu-printer__*_call",
+    "bambu-printer__cad_run",
+    "bambu-printer__bambu_connect_import_file",
+    "bambu-printer__*_edit_model",
+]
+
+DEFAULTS: dict[str, Any] = {
+    "server": {"host": "127.0.0.1", "port": 8765, "path": "/mcp", "name": "mcp-proxy"},
+    "auth": {"token_env": "MCP_PROXY_TOKEN", "keychain_service": "mcp-proxy-token"},
+    "discovery": {
+        "sources": ["claude_code", "claude_code_settings", "claude_desktop", "desktop_extensions"],
+        "exclude": [],
+        "extra_servers": {},
+        "extra_path": [],
+    },
+    "routing": {
+        # Globs on server name. Anything not listed falls to `default`.
+        "private": ["mac-messages", "apple-calendar", "imessage*", "*mail*", "*contacts*"],
+        "public": ["spotify*", "music-vibes", "bambu-printer"],
+        "default": "private",
+    },
+    "tools": {"deny": DEFAULT_DENY, "allow": []},
+    "backends": {
+        "ollama": {
+            "base_url": "http://localhost:11434/v1",
+            "model": "qwen3.5:4b",
+            "router_model": None,  # defaults to `model`
+            "timeout": 180,
+        },
+        "hackclub": {
+            "enabled": True,
+            "base_url": "https://ai.hackclub.com/proxy/v1",
+            "model": "qwen/qwen4-35b-a3b",
+            "api_key_env": "HCAI_KEY",
+            "keychain_service": "mcp-proxy-hackclub",
+            "timeout": 120,
+        },
+    },
+    "worker": {
+        "max_steps": 8,
+        "tool_timeout": 60,
+        "connect_timeout": 45,
+        "max_output_chars_per_call": 4000,
+        "max_output_chars_total": 20000,
+    },
+}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILES = [PROJECT_ROOT / ".env", Path("~/.config/mcp-proxy/.env").expanduser()]
+
+
+def load_env_files(paths: list[Path] | None = None) -> list[str]:
+    """Load KEY=VALUE lines into os.environ without overriding variables already set.
+
+    Returns the names that were loaded (never the values).
+    """
+    loaded: list[str] = []
+    for path in paths if paths is not None else ENV_FILES:
+        try:
+            lines = path.read_text().splitlines()
+        except (FileNotFoundError, PermissionError, IsADirectoryError):
+            continue
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.removeprefix("export ").partition("=")
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            elif " #" in value:
+                value = value.split(" #", 1)[0].rstrip()
+            if key and key not in os.environ:
+                os.environ[key] = value
+                loaded.append(key)
+    if loaded:
+        log.info("loaded %d variable(s) from .env", len(loaded))
+    return loaded
+
+
+def load_config(path: Path | None = None) -> dict[str, Any]:
+    load_env_files()
+    path = path or DEFAULT_CONFIG_PATH
+    user: dict[str, Any] = {}
+    if path.exists():
+        user = yaml.safe_load(path.read_text()) or {}
+        log.info("loaded config from %s", path)
+    else:
+        log.info("no config at %s, using defaults", path)
+    return _deep_merge(DEFAULTS, user)
+
+
+def keychain_secret(service: str | None) -> str | None:
+    """Read a generic password from the macOS login keychain."""
+    if not service:
+        return None
+    try:
+        out = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.strip() or None
+
+
+def resolve_secret(env_name: str | None, keychain_service: str | None) -> str | None:
+    if env_name and os.environ.get(env_name):
+        return os.environ[env_name]
+    return keychain_secret(keychain_service)

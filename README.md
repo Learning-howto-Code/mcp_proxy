@@ -1,1 +1,136 @@
 # mcp_proxy
+
+Lets cloud agents and other LLM harnesses use the MCP servers installed on this Mac.
+
+The proxy finds the MCP servers configured for Claude Code and Claude Desktop and connects to all of them.
+It exposes **one** MCP tool, `forward`. The host LLM sends a plain-language request. A worker LLM on the Mac
+picks the tools, calls them, and returns its answer along with the raw tool outputs.
+
+```
+cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ mcp_proxy (127.0.0.1:8765/mcp)
+                                                         │  forward(request)
+                                                         ├─ router (local Ollama) picks servers
+                                                         ├─ private servers → Ollama worker (qwen3.5:4b, on-device)
+                                                         └─ public servers  → Hack Club AI worker
+                                                                 │
+                              mac-messages · apple-calendar · spotify · music-vibes · bambu-printer
+```
+
+## Where the servers come from
+
+The first source that defines a server name wins:
+
+1. `extra_servers` in the proxy config
+2. `~/.claude.json` → `mcpServers` (Claude Code user scope)
+3. `~/.claude/settings.json` → `mcpServers`
+4. `~/Library/Application Support/Claude/claude_desktop_config.json`
+5. Enabled Claude Desktop extensions (`Claude Extensions/*/manifest.json`)
+
+Run `python -m mcp_proxy list` to see what was found and whether each server connected.
+
+## Privacy routing
+
+- **Private** servers (`mac-messages`, `apple-calendar`, and any server not listed) run only on local Ollama.
+- **Public** servers (`spotify*`, `music-vibes`, `bambu-printer`) run on Hack Club AI.
+- The local model picks the servers first, so the request text never leaves the Mac before that decision.
+- If a request needs any private server, the whole request runs locally.
+- The Hack Club model is only given public servers' tools. This is enforced in code.
+- Private backends must use a localhost URL. Ollama `-cloud` models are refused.
+- If Hack Club fails (no key, daily limit, rate limit), the request runs on Ollama.
+
+## Blocked tools
+
+Tools that send, delete, cancel, start prints, upload, or change printer settings are blocked by default
+(see `DEFAULT_DENY` in `src/mcp_proxy/config.py`). They still appear in `forward`'s description, marked
+`(disabled)`. To allow one, add it to the config:
+
+```yaml
+tools:
+  allow: ["mac-messages__tool_send_message"]
+```
+
+## Setup
+
+```bash
+ollama pull qwen3.5:4b
+```
+
+```bash
+python3 -m venv venv && venv/bin/pip install -e ".[dev]"
+```
+
+```bash
+mkdir -p ~/.config/mcp-proxy && cp config.example.yaml ~/.config/mcp-proxy/config.yaml
+```
+
+Put the Hack Club key (from https://ai.hackclub.com/dashboard) in `.env` at the project root as
+`HCAI_KEY=...`. The file is gitignored, and the proxy loads it at startup without overriding variables that are
+already set. `~/.config/mcp-proxy/.env` works too. As another option, store the key in the keychain; the prompt
+keeps it out of shell history:
+
+```bash
+security add-generic-password -U -s mcp-proxy-hackclub -a mcp-proxy -w
+```
+
+Try it:
+
+```bash
+venv/bin/python -m mcp_proxy list
+```
+
+```bash
+venv/bin/python -m mcp_proxy ask "what's on my calendar tomorrow?"
+```
+
+Run it as a background service (launchd). On first start it creates a bearer token in the keychain:
+
+```bash
+./deploy/install.sh
+```
+
+```bash
+venv/bin/python -m mcp_proxy token
+```
+
+Expose it with Tailscale Funnel:
+
+```bash
+tailscale funnel --bg 8765
+```
+
+Then point the cloud agent at `https://<mac-name>.<tailnet>.ts.net/mcp` with the header
+`Authorization: Bearer <token>`.
+
+**macOS permissions:** under launchd, `mac-messages` needs Full Disk Access. Grant it to
+`venv/bin/python`'s real binary (`readlink -f venv/bin/python`) in System Settings → Privacy & Security.
+Spotify tools need the Spotify desktop app installed.
+
+## Local use over stdio
+
+```json
+{ "mcpServers": { "mcp-proxy": { "command": "/path/to/mcp_proxy/venv/bin/python", "args": ["-m", "mcp_proxy", "serve", "--stdio"] } } }
+```
+
+The proxy skips any server named `mcp-proxy` during discovery, so it never connects to itself.
+
+## Caveats
+
+- **Hack Club AI rules** say the service is not for "proxies" or "coding agents". A cloud coding agent calling
+  this proxy, which then calls Hack Club, may break those rules. Check with Hack Club first. To use only the
+  local model, set `backends.hackclub.enabled: false`.
+- With Funnel on, the endpoint is reachable from the public internet. The bearer token is the only thing
+  protecting it. Keep the token secret, and rotate it by deleting the keychain item and restarting.
+- `qwen3.5:4b` is small. Requests with many steps, or servers with many tools (bambu has 75), may go wrong.
+  Pass `server` to `forward` to narrow the choice, or set a bigger local model.
+- Images in tool results (for example printer camera snapshots) are replaced with a placeholder.
+
+## Logs
+
+- Proxy log: `~/Library/Logs/mcp-proxy/proxy.log`
+- Each stdio server's stderr: `~/Library/Logs/mcp-proxy/<server>.stderr.log`
+
+## Tests
+
+```bash
+venv/bin/python -m pytest
+```
