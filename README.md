@@ -7,7 +7,11 @@ It exposes **one** MCP tool, `forward`. The host LLM sends a plain-language requ
 picks the tools, calls them, and returns its answer along with the raw tool outputs.
 
 ```
-cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ mcp_proxy (127.0.0.1:8765/mcp)
+cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ relay on the Pi (127.0.0.1:8766/mcp)
+                                                         │  Mac online?  yes → pass through
+                                                         │               no  → "offline", queue job, get_result later
+                                                         ▼  (tailnet only, tailscale serve)
+                                                     mcp_proxy on the Mac (127.0.0.1:8765/mcp)
                                                          │  forward(request)
                                                          ├─ injection screen (Hack Club, gpt-oss-safeguard-20b)
                                                          ├─ router (local Ollama) picks servers
@@ -15,6 +19,78 @@ cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ mcp_proxy (
                                                          └─ public servers  → Hack Club AI worker
                                                                  │
                               mac-messages · apple-calendar · spotify · music-vibes · bambu-printer
+```
+
+## When the Mac is offline
+
+The Mac can't answer when it is asleep, off or off the network, so agents connect to a small relay on a
+Raspberry Pi instead (`python -m mcp_proxy relay`, see `src/mcp_proxy/relay.py`). The relay exposes the same
+`forward` tool plus `get_result`.
+
+- **Mac online:** requests pass straight through to the Mac.
+- **Mac offline:** `forward` answers within seconds: the Mac is offline (with when it was last seen), and the
+  request is queued as a job. Nothing hangs.
+- **Mac back:** the relay checks the Mac's `/healthz` every 15 s. When it answers, queued jobs run oldest first,
+  **read-only**: only tools that clearly just look things up are offered (`get`, `list`, `search`, `find`, `read`,
+  ... and never `send`, `delete`, `play`, `set`, `create`, ...). A request that needs an action has to be sent
+  again. The agent collects answers with `get_result(job_id)`.
+- Jobs expire after 24 h unrun; results are kept 7 days. A job is retried at most 3 times.
+- If the Mac drops mid-request, the agent is told the outcome is unknown and a read-only rerun is queued.
+- While a request runs, the relay keeps checking the Mac. If it stops answering twice in a row (lid closed,
+  asleep), the relay gives up on the call at once instead of waiting out the timeout. A queued job cut off
+  this way goes back in the queue without using up one of its 3 attempts.
+- A replayed job is told when it was first sent, so "today" or "tomorrow" keep their original meaning.
+  The Mac's worker is always given the current date and time.
+
+On the Mac itself:
+
+- Every `forward` call answers within `worker.request_timeout` (240 s), even if a model or tool hangs.
+- While a request runs, the proxy holds a `caffeinate -i` assertion so idle sleep can't cut it off. Closing
+  the lid on battery still puts the Mac to sleep; the relay handles that case.
+- After the Mac wakes from sleep, the proxy checks every server connection and rebuilds the stale ones before
+  the next request, instead of waiting for the 10-minute retry.
+
+Relay setup on the Pi (Python 3.11+):
+
+```bash
+git clone <this repo> ~/mcp_proxy && cd ~/mcp_proxy
+```
+
+```bash
+mkdir -p ~/.config/mcp-proxy && (umask 077; echo "MCP_PROXY_TOKEN=<the Mac's token>" > ~/.config/mcp-proxy/.env)
+```
+
+```bash
+./deploy/install-relay.sh
+```
+
+```bash
+tailscale funnel --bg 8766
+```
+
+The Pi must reach the Mac over the tailnet. If the Pi doesn't use MagicDNS (`tailscale set --accept-dns=true`),
+pin the Mac's name to its tailnet addresses (`tailscale ip <mac-name>`) in `/etc/hosts`:
+
+```bash
+echo "$(tailscale ip -4 <mac-name>) <mac-name>.<tailnet>.ts.net" | sudo tee -a /etc/hosts
+```
+
+On the Mac, serve the proxy to the tailnet only (no Funnel):
+
+```bash
+tailscale funnel --https=443 off
+```
+
+```bash
+tailscale serve --bg 8765
+```
+
+Agents then use `https://<pi-name>.<tailnet>.ts.net/mcp` with the same bearer token. Relay settings are under
+`relay:` in the Pi's `~/.config/mcp-proxy/config.yaml`; `upstream_url` (the Mac's tailnet URL) is required:
+
+```yaml
+relay:
+  upstream_url: https://<mac-name>.<tailnet>.ts.net/mcp
 ```
 
 ## Where the servers come from
@@ -107,13 +183,13 @@ Run it as a background service (launchd). On first start it creates a bearer tok
 venv/bin/python -m mcp_proxy token
 ```
 
-Expose it with Tailscale Funnel:
+Expose it to your tailnet, and put the relay on a Pi in front of it (see "When the Mac is offline"):
 
 ```bash
-tailscale funnel --bg 8765
+tailscale serve --bg 8765
 ```
 
-Then point the cloud agent at `https://<mac-name>.<tailnet>.ts.net/mcp` with the header
+Then point the cloud agent at the relay, `https://<pi-name>.<tailnet>.ts.net/mcp`, with the header
 `Authorization: Bearer <token>`.
 
 **macOS permissions:** under launchd, `mac-messages` needs Full Disk Access. Grant it to
@@ -133,7 +209,7 @@ The proxy skips any server named `mcp-proxy` during discovery, so it never conne
 - **Hack Club AI rules** say the service is not for "proxies" or "coding agents". A cloud coding agent calling
   this proxy, which then calls Hack Club, may break those rules. Check with Hack Club first. To use only the
   local model, set `backends.hackclub.enabled: false`.
-- With Funnel on, the endpoint is reachable from the public internet. The bearer token is the only thing
+- With Funnel on (on the Pi), the endpoint is reachable from the public internet. The bearer token is the only thing
   protecting it. Keep the token secret, and rotate it by deleting the keychain item and restarting.
 - `qwen3.5:4b` is small. Requests with many steps, or servers with many tools (bambu has 75), may go wrong.
   Pass `server` to `forward` to narrow the choice, or set a bigger local model.

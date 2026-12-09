@@ -7,7 +7,10 @@ import contextlib
 import hmac
 import logging
 import secrets
+import shutil
 import subprocess
+import sys
+import time
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -19,13 +22,15 @@ from .llm import build_backends
 from .policy import Policy
 from .screen import build_screener
 from .upstream import UpstreamPool
-from .worker import Worker
+from .worker import ForwardResult, Worker
 
 log = logging.getLogger(__name__)
 
 _UNSET: Any = object()
 
 REFRESH_SECONDS = 600
+TICK_SECONDS = 15
+WAKE_GAP_SECONDS = 30  # wall clock moved this much more than the monotonic clock: the Mac slept
 
 FORWARD_INTRO = """Run a task on the user's Mac using its local MCP tools. Describe what you want in plain language \
 (e.g. "what song is playing on Spotify", "list my calendar events tomorrow"). A worker model on the Mac picks and \
@@ -69,16 +74,29 @@ class Proxy:
         if screener is _UNSET:
             screener = build_screener(cfg)
         self.worker = Worker(pool, self.policy, local, remote, cfg, screener=screener)
+        self.keep_awake = KeepAwake()
         self.mcp = MCPServer(
             cfg["server"].get("name", "mcp-proxy"),
             instructions="Use the `forward` tool to act on the user's Mac (music, messages, calendar, printer, ...).",
         )
         self._registered = False
 
-    async def forward(self, request: str, server: str | None = None) -> str:
+    async def forward(self, request: str, server: str | None = None, read_only: bool = False) -> str:
         """Forward a natural-language task to the worker model on the Mac."""
-        result = await self.worker.run(request, server_hint=server)
         wcfg = self.cfg["worker"]
+        limit = float(wcfg.get("request_timeout", 240))
+        with self.keep_awake:
+            try:
+                result = await asyncio.wait_for(
+                    self.worker.run(request, server_hint=server, read_only=read_only), timeout=limit
+                )
+            except asyncio.TimeoutError:
+                log.warning("forward timed out after %.0fs", limit)
+                result = ForwardResult(
+                    answer=f"The request did not finish within {limit:.0f}s and was stopped. "
+                    "Some tool calls may have run. Try a smaller request or pass `server`.",
+                    backend="none", model="-", servers=[],
+                )
         return result.render(per_call=wcfg["max_output_chars_per_call"], total=wcfg["max_output_chars_total"])
 
     def register(self) -> None:
@@ -88,13 +106,29 @@ class Proxy:
         self.mcp.add_tool(self.forward, name="forward", description=build_description(self.pool, self.policy))
         self._registered = True
 
+    async def reconnect_down(self, force: bool = False) -> None:
+        await asyncio.gather(
+            *(up.connect(force=force) for up in self.pool.upstreams.values() if up.status != "up"),
+            return_exceptions=True,
+        )
+        self.register()
+
     async def refresh_forever(self) -> None:
+        """Retry down servers every REFRESH_SECONDS, and right away after the Mac wakes from sleep."""
+        last_wall, last_mono, last_refresh = time.time(), time.monotonic(), time.monotonic()
         while True:
-            await asyncio.sleep(REFRESH_SECONDS)
-            for up in self.pool.upstreams.values():
-                if up.status != "up":
-                    await up.connect()
-            self.register()
+            await asyncio.sleep(TICK_SECONDS)
+            wall, mono = time.time(), time.monotonic()
+            slept = (wall - last_wall) - (mono - last_mono)
+            last_wall, last_mono = wall, mono
+            if slept > WAKE_GAP_SECONDS:
+                log.info("woke after ~%.0fs asleep; checking servers", slept)
+                await asyncio.gather(*(up.ping() for up in self.pool.upstreams.values()), return_exceptions=True)
+                await self.reconnect_down(force=True)
+                last_refresh = mono
+            elif mono - last_refresh >= REFRESH_SECONDS:
+                await self.reconnect_down()
+                last_refresh = mono
 
     async def serve_stdio(self) -> None:
         async with self.pool:
@@ -124,6 +158,33 @@ class Proxy:
                 await uvicorn.Server(config).serve()
             finally:
                 refresher.cancel()
+
+
+class KeepAwake:
+    """Hold a `caffeinate -i` assertion while any request runs, so idle sleep can't cut one off."""
+
+    def __init__(self) -> None:
+        self.active = 0
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.enabled = sys.platform == "darwin" and shutil.which("caffeinate") is not None
+
+    def __enter__(self) -> "KeepAwake":
+        self.active += 1
+        if self.enabled and self.proc is None:
+            try:
+                self.proc = subprocess.Popen(["caffeinate", "-i"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                log.warning("caffeinate failed: %s", exc)
+                self.enabled = False
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.active -= 1
+        if self.active == 0 and self.proc is not None:
+            self.proc.terminate()
+            with contextlib.suppress(Exception):
+                self.proc.wait(timeout=2)
+            self.proc = None
 
 
 class BearerAuth:

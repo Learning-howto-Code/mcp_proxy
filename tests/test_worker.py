@@ -250,3 +250,36 @@ async def test_public_output_not_redacted(pool):
                                    final("call 555-010-9999")], private=True)
     out = await proxy_with(pool, local, None).forward("now playing", server="spotify-applescript")
     assert "555-010-9999" in out
+
+
+async def test_read_only_run_hides_write_tools(pool):
+    local = FakeBackend("ollama", [final("ok")], private=True)
+    cfg = {"tools": {"allow": ["mac-messages__tool_send_message"]}}
+    out = await proxy_with(pool, local, None, cfg=cfg).forward("read texts", server="mac-messages", read_only=True)
+    names = {t["function"]["name"] for t in local.requests[0]["tools"]}
+    assert "mac-messages__tool_send_message" not in names
+    assert "mac-messages__tool_get_recent_messages" in names
+    assert "read-only" in local.requests[0]["messages"][0]["content"] and "ran read-only" in out
+
+
+async def test_request_deadline(pool):
+    import asyncio
+
+    class Slow(FakeBackend):
+        async def chat_with_retry(self, *a, **k):
+            await asyncio.sleep(5)
+
+    local = Slow("ollama", [], private=True)
+    proxy = proxy_with(pool, local, None, cfg={"worker": {"request_timeout": 0.2}})
+    out = await proxy.forward("anything", server="spotify-applescript")
+    assert "did not finish within 0s" in out or "did not finish within" in out
+
+
+async def test_worker_prompt_has_current_date(pool):
+    from datetime import datetime
+
+    local = FakeBackend("ollama", [route("mac-messages"), final("done")], private=True)
+    remote = FakeBackend("hackclub", [], private=False)
+    await proxy_with(pool, local, remote).forward("what's on tomorrow")
+    system = local.requests[1]["messages"][0]["content"]
+    assert f"Current local date and time: {datetime.now().astimezone():%A %Y-%m-%d}" in system

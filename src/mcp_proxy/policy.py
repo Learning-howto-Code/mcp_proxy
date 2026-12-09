@@ -2,12 +2,33 @@
 
 from __future__ import annotations
 
+import re
 from fnmatch import fnmatchcase
 from typing import Any, Literal
 
 from .config import ALWAYS_LOCAL
 
 Privacy = Literal["private", "public"]
+
+# Words in a tool name that mean it only looks things up / changes something. Used for read-only runs
+# (requests queued while the Mac was offline). A write word always wins, so unknown tools stay blocked.
+READ_WORDS = {
+    "get", "list", "search", "find", "read", "check", "fetch", "query", "inspect", "status", "info",
+    "describe", "lookup", "show", "count", "preview", "state", "position", "volume", "shuffle", "repeat",
+}
+WRITE_WORDS = {
+    "set", "send", "play", "pause", "playpause", "next", "previous", "delete", "create", "update", "start",
+    "stop", "cancel", "upload", "save", "remove", "trash", "move", "print", "skip", "clear", "edit", "run",
+    "call", "import", "rotate", "scale", "lay", "merge", "center", "extend", "slice", "make", "record",
+    "assess", "reread", "resume", "forward", "reply", "label", "unlabel", "mark", "unmark", "share", "copy",
+    "write", "add", "approve", "generate", "snapshot", "frame", "stream", "setup", "connect", "apply",
+    "draft", "untrash", "bridge", "drying", "download", "attachment",
+}
+
+
+def _words(name: str) -> set[str]:
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    return {w for w in re.split(r"[^a-zA-Z0-9]+", spaced.lower()) if w}
 
 
 def _match(name: str, patterns: list[str]) -> bool:
@@ -40,6 +61,14 @@ class Policy:
 
     def redacts(self, server: str) -> bool:
         return _match(server, self.redact)
+
+    @staticmethod
+    def tool_read_only(name: str, read_only_hint: bool | None = None, destructive_hint: bool | None = None) -> bool:
+        """True only for tools that clearly just read. Unknown or mixed names count as writes."""
+        words = _words(name)
+        if destructive_hint or words & WRITE_WORDS:
+            return False
+        return bool(read_only_hint) or bool(words & READ_WORDS)
 
     def tool_allowed(self, server: str, tool: str) -> bool:
         qualified = f"{server}__{tool}"

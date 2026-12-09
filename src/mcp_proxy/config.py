@@ -82,9 +82,21 @@ DEFAULTS: dict[str, Any] = {
     "screening": {"model": "openai/gpt-oss-safeguard-20b", "timeout": 30},
     # Servers whose tool output has contact details redacted (ALWAYS_LOCAL servers are always included).
     "redact": {"servers": ["mac-messages"]},
+    # Settings for `mcp-proxy relay`, the always-on relay that runs on another machine (a Raspberry Pi).
+    "relay": {
+        "upstream_url": None,  # the Mac proxy's tailnet URL, e.g. https://<mac-name>.<tailnet>.ts.net/mcp
+        "host": "127.0.0.1",
+        "port": 8766,
+        "db": "~/.local/share/mcp-proxy/relay.db",
+        "queue_ttl_hours": 24,
+        "poll_seconds": 15,
+        "connect_timeout": 5,
+        "request_timeout": 300,
+    },
     "worker": {
         "max_steps": 8,
         "tool_timeout": 60,
+        "request_timeout": 240,  # a forward call always answers within this many seconds
         "connect_timeout": 45,
         "max_output_chars_per_call": 4000,
         "max_output_chars_total": 20000,

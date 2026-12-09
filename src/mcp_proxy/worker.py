@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from .llm import BackendError, ChatBackend
@@ -141,7 +142,9 @@ class Worker:
 
     # ---- main entry ----------------------------------------------------
 
-    async def run(self, request: str, server_hint: str | list[str] | None = None) -> ForwardResult:
+    async def run(
+        self, request: str, server_hint: str | list[str] | None = None, read_only: bool = False
+    ) -> ForwardResult:
         # Injection screen runs first; nothing else happens unless it clearly passes (fail closed).
         if self.screener is None:
             return ForwardResult(
@@ -180,14 +183,16 @@ class Worker:
             # Structural guarantee: the remote model never receives a private server's tools.
             servers = [s for s in servers if self.policy.privacy(s) == "public"]
 
-        log.info("forward: backend=%s servers=%s", backend.name, servers)
+        log.info("forward: backend=%s servers=%s read_only=%s", backend.name, servers, read_only)
+        if read_only:
+            notes.append("ran read-only: tools that send, delete or change things were not available")
         try:
-            result = await self._loop(backend, request, servers)
+            result = await self._loop(backend, request, servers, read_only)
         except BackendError as exc:
             if backend is self.remote:
                 log.warning("remote backend failed (%s); retrying on local model", exc)
                 notes.append(f"Hack Club failed ({exc.status or 'network'}); reran on local model")
-                result = await self._loop(self.local, request, servers)
+                result = await self._loop(self.local, request, servers, read_only)
             else:
                 return ForwardResult(
                     answer=f"Local model failed: {exc}. Is Ollama running with model {self.local.model}?",
@@ -196,18 +201,30 @@ class Worker:
         result.notes = notes + result.notes
         return result
 
-    async def _loop(self, backend: ChatBackend, request: str, servers: list[str]) -> ForwardResult:
+    async def _loop(
+        self, backend: ChatBackend, request: str, servers: list[str], read_only: bool = False
+    ) -> ForwardResult:
         pinned = [s for s in servers if self.policy.always_local(s)]
         if pinned and not backend.private:
             raise RuntimeError(f"{', '.join(pinned)} must run on local Ollama, not {backend.name}")
         redacting = any(self.policy.redacts(s) for s in servers)
         all_tools = self.pool.tools(servers)
-        allowed = [t for t in all_tools if self.policy.tool_allowed(t.server, t.name)]
+        allowed = [
+            t for t in all_tools
+            if self.policy.tool_allowed(t.server, t.name)
+            and (not read_only or self.policy.tool_read_only(t.name, t.read_only_hint, t.destructive_hint))
+        ]
         disabled = [t.qualified for t in all_tools if t not in allowed]
         by_name = {t.qualified: t for t in allowed}
         tools_payload = [openai_tool(t) for t in allowed]
 
-        system = WORKER_SYSTEM
+        now = datetime.now().astimezone()
+        system = WORKER_SYSTEM + f"\nCurrent local date and time: {now:%A %Y-%m-%d %H:%M %Z}."
+        if read_only:
+            system += (
+                "\nThis is a delayed, read-only run: you may only look things up. If the request needs an action "
+                "(sending, deleting, playing, changing anything), do not attempt it; say it must be requested again."
+            )
         if disabled:
             system += "\nDisabled tools (you cannot call them; tell the requester if needed): " + ", ".join(disabled)
         messages: list[dict[str, Any]] = [

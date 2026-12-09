@@ -1,0 +1,436 @@
+"""Always-on relay (runs on a Raspberry Pi) in front of the Mac proxy.
+
+Agents connect to the relay. When the Mac answers, requests pass straight through. When it doesn't, the
+relay answers at once that the Mac is offline, queues the request, and runs it read-only when the Mac is
+back; the agent collects the answer with `get_result`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import secrets
+import sqlite3
+import time
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+import httpx
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+
+from .config import resolve_secret
+
+log = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 3
+HEARTBEAT_MISSES = 2  # failed health checks in a row, mid-request, before the Mac counts as gone
+
+RELAY_NOTE = """This endpoint is a relay in front of the user's Mac. If the Mac is asleep or offline, `forward` \
+answers right away with a job id instead of waiting. The request is queued and runs automatically, read-only \
+(lookups only: nothing is sent, deleted, played or changed), when the Mac is back online. Call `get_result` with \
+the job id later to collect it. Requests that need an action must be sent again once the Mac is online."""
+
+DEFAULT_DESCRIPTION = "Run a task on the user's Mac using its local MCP tools. Describe what you want in plain language."
+
+
+class MacUnreachable(Exception):
+    """The Mac could not be reached; the request was never delivered."""
+
+
+class MacDropped(Exception):
+    """The connection broke after the request was sent; it may or may not have run."""
+
+
+class MacAsleep(MacDropped):
+    """The Mac stopped answering health checks while a request was running (lid closed, asleep, offline)."""
+
+
+def _fmt(ts: float | None) -> str:
+    return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M %Z") if ts else "never"
+
+
+def delayed_request(job: "Job") -> str:
+    """The request as replayed on the Mac: says when it was sent, so "today"/"tomorrow" keep their meaning."""
+    return (f"[Sent {_fmt(job.created)} while the Mac was offline; read relative dates such as "
+            f"'today' or 'tomorrow' from that time.]\n{job.request}")
+
+
+# ---- job queue -----------------------------------------------------------------------------------------
+
+
+@dataclass
+class Job:
+    id: str
+    request: str
+    server: str | None
+    created: float
+    status: str  # queued | running | done | failed | expired
+    attempts: int = 0
+    result: str | None = None
+    note: str | None = None
+    finished: float | None = None
+
+
+class JobStore:
+    def __init__(self, path: str | Path):
+        if str(path) != ":memory:":
+            Path(path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+            path = Path(path).expanduser()
+        self.db = sqlite3.connect(str(path))
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, request TEXT NOT NULL, server TEXT, created REAL NOT NULL,
+                status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, result TEXT, note TEXT, finished REAL
+            );
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+            """
+        )
+        # A job left "running" by a crash or restart goes back in the queue.
+        self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+        self.db.commit()
+
+    def add(self, request: str, server: str | None, note: str | None = None) -> Job:
+        job = Job(id=secrets.token_urlsafe(6), request=request, server=server, created=time.time(),
+                  status="queued", note=note)
+        self.db.execute(
+            "INSERT INTO jobs (id, request, server, created, status, note) VALUES (?, ?, ?, ?, ?, ?)",
+            (job.id, job.request, job.server, job.created, job.status, job.note),
+        )
+        self.db.commit()
+        return job
+
+    def get(self, job_id: str) -> Job | None:
+        row = self.db.execute("SELECT * FROM jobs WHERE id = ?", (job_id.strip(),)).fetchone()
+        return Job(**dict(row)) if row else None
+
+    def pending(self) -> list[Job]:
+        rows = self.db.execute("SELECT * FROM jobs WHERE status = 'queued' ORDER BY created").fetchall()
+        return [Job(**dict(r)) for r in rows]
+
+    def update(self, job_id: str, **fields: Any) -> None:
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE jobs SET {cols} WHERE id = ?", (*fields.values(), job_id))
+        self.db.commit()
+
+    def expire(self, ttl_seconds: float, keep_seconds: float = 7 * 86400) -> int:
+        now = time.time()
+        cur = self.db.execute(
+            "UPDATE jobs SET status='expired', finished=? WHERE status='queued' AND created < ?",
+            (now, now - ttl_seconds),
+        )
+        self.db.execute("DELETE FROM jobs WHERE finished IS NOT NULL AND finished < ?", (now - keep_seconds,))
+        self.db.commit()
+        return cur.rowcount
+
+    def meta(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+        self.db.commit()
+
+
+# ---- link to the Mac ----------------------------------------------------------------------------------
+
+
+class MacLink:
+    """Calls the Mac proxy's `forward` over MCP, telling "never delivered" apart from "dropped mid-way"."""
+
+    def __init__(
+        self,
+        url: str,
+        token: str | None,
+        connect_timeout: float = 5.0,
+        request_timeout: float = 300.0,
+        target_factory: Callable[[], Any] | None = None,
+        health: Callable[[], Any] | None = None,
+    ):
+        self.url = url
+        self.token = token
+        self.connect_timeout = connect_timeout
+        self.request_timeout = request_timeout
+        self._target_factory = target_factory or self._http_target
+        self._health = health
+        parts = urlsplit(url)
+        self.health_url = f"{parts.scheme}://{parts.netloc}/healthz"
+
+    def _http_target(self) -> Any:
+        import httpx2
+        from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else None
+        http = create_mcp_http_client(
+            headers=headers, timeout=httpx2.Timeout(self.request_timeout, connect=self.connect_timeout)
+        )
+        return streamable_http_client(self.url, http_client=http), [http]
+
+    async def healthy(self) -> bool:
+        if self._health is not None:
+            result = self._health()
+            return bool(await result) if asyncio.iscoroutine(result) else bool(result)
+        try:
+            async with httpx.AsyncClient(timeout=self.connect_timeout) as client:
+                resp = await client.get(self.health_url)
+            return resp.status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    async def _session(self, stack: AsyncExitStack) -> Client:
+        target = self._target_factory()
+        if isinstance(target, tuple):
+            target, extras = target
+            for cm in extras:
+                await stack.enter_async_context(cm)
+        return await stack.enter_async_context(Client(target, read_timeout_seconds=self.request_timeout))
+
+    async def forward(self, request: str, server: str | None = None, read_only: bool = False) -> str:
+        args: dict[str, Any] = {"request": request}
+        if server:
+            args["server"] = server
+        if read_only:
+            args["read_only"] = True
+        sent = False
+        text = ""
+        try:
+            async with AsyncExitStack() as stack:
+                client = await self._session(stack)
+                sent = True
+                result = await client.call_tool("forward", args)
+                text = "\n".join(getattr(b, "text", "") for b in result.content or []) or "(no output)"
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001 - transport errors arrive wrapped in exception groups
+            if text:  # the answer arrived; only closing the session failed
+                return text
+            raise (MacDropped if sent else MacUnreachable)(_describe(exc)) from exc
+        return text
+
+    async def description(self) -> str | None:
+        with contextlib.suppress(Exception):
+            async with AsyncExitStack() as stack:
+                client = await self._session(stack)
+                for tool in (await client.list_tools()).tools:
+                    if tool.name == "forward":
+                        return tool.description
+        return None
+
+
+def _describe(exc: BaseException) -> str:
+    if isinstance(exc, BaseExceptionGroup):
+        return "; ".join(_describe(e) for e in exc.exceptions)
+    return f"{type(exc).__name__}: {exc}"[:300]
+
+
+# ---- relay server -------------------------------------------------------------------------------------
+
+
+class Relay:
+    def __init__(self, cfg: dict[str, Any], link: MacLink | None = None, store: JobStore | None = None):
+        rcfg = cfg["relay"]
+        self.cfg = cfg
+        self.ttl = float(rcfg.get("queue_ttl_hours", 24)) * 3600
+        self.poll = float(rcfg.get("poll_seconds", 15))
+        token = resolve_secret(cfg["auth"].get("token_env"), cfg["auth"].get("keychain_service"))
+        self.link = link or MacLink(
+            rcfg["upstream_url"], token,
+            connect_timeout=float(rcfg.get("connect_timeout", 5)),
+            request_timeout=float(rcfg.get("request_timeout", 300)),
+        )
+        self.store = store or JobStore(rcfg.get("db", "~/.local/share/mcp-proxy/relay.db"))
+        self.online = False
+        last = self.store.meta("last_seen")
+        self.last_seen: float | None = float(last) if last else None
+        self._drain_lock = asyncio.Lock()
+        self.mcp = MCPServer(
+            cfg["server"].get("name", "mcp-proxy"),
+            instructions="Use `forward` to act on the user's Mac; if it is offline, collect queued answers with "
+            "`get_result`.",
+        )
+        self._registered = False
+
+    # ---- tools --------------------------------------------------------------------------------------
+
+    async def forward(self, request: str, server: str | None = None) -> str:
+        """Forward a task to the Mac, or queue it if the Mac is offline."""
+        if self.online or await self.check():
+            try:
+                return await self._watched(self.link.forward(request, server))
+            except MacUnreachable as exc:
+                log.info("mac unreachable on forward: %s", exc)
+                self._went_offline()
+                return self._queued(request, server)
+            except MacDropped as exc:
+                log.warning("mac dropped mid-request: %s", exc)
+                self._went_offline()
+                return self._queued(
+                    request, server,
+                    lead="The Mac went offline while this request was running. Anything it started may or may "
+                    "not have finished.",
+                    note="dropped mid-request; rerun read-only",
+                )
+        return self._queued(request, server)
+
+    async def get_result(self, job_id: str) -> str:
+        """Get the answer to a request that was queued while the Mac was offline."""
+        job = self.store.get(job_id)
+        if job is None:
+            return f"No job {job_id!r}. Job ids are shown when a request is queued; results are kept for 7 days."
+        when = _fmt(job.created)
+        if job.status == "done":
+            return f"Job {job.id} (queued {when}, ran {_fmt(job.finished)}, read-only):\n\n{job.result}"
+        if job.status == "failed":
+            return f"Job {job.id} failed after {job.attempts} attempts: {job.note or 'unknown error'}."
+        if job.status == "expired":
+            return f"Job {job.id} expired: the Mac did not come back within {self.ttl / 3600:.0f}h. Send it again."
+        state = "running now" if job.status == "running" else "waiting for the Mac"
+        return (f"Job {job.id} is {state} (queued {when}). Mac {self._status_line()}. Ask again later.")
+
+    # ---- state --------------------------------------------------------------------------------------
+
+    def _status_line(self) -> str:
+        return "online" if self.online else f"offline, last seen {_fmt(self.last_seen)}"
+
+    def _went_offline(self) -> None:
+        if self.online:
+            log.info("mac is offline")
+        self.online = False
+
+    def _queued(self, request: str, server: str | None, lead: str = "", note: str | None = None) -> str:
+        job = self.store.add(request, server, note=note)
+        head = lead or f"The Mac is offline (last seen {_fmt(self.last_seen)})."
+        return (
+            f"{head} Your request was queued as job `{job.id}`. When the Mac is back it runs read-only: lookups "
+            f"work, but nothing is sent, deleted, played or changed. Call `get_result` with job_id \"{job.id}\" "
+            f"later. Queued jobs expire after {self.ttl / 3600:.0f}h."
+        )
+
+    async def check(self) -> bool:
+        up = await self.link.healthy()
+        if up:
+            self.last_seen = time.time()
+            self.store.set_meta("last_seen", str(self.last_seen))
+            if not self.online:
+                log.info("mac is online")
+                self.online = True
+                await self.refresh_description()
+        else:
+            self._went_offline()
+        return up
+
+    async def _watched(self, call: Any) -> str:
+        """Await a call to the Mac while checking its health every poll interval.
+
+        If the Mac stops answering (lid closed, asleep, network gone), give up on the call at once and raise
+        MacAsleep, instead of waiting out the full request timeout.
+        """
+        task = asyncio.ensure_future(call)
+        misses = 0
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=self.poll)
+                if done:
+                    return task.result()
+                if await self.link.healthy():
+                    misses = 0
+                    self.last_seen = time.time()
+                    self.store.set_meta("last_seen", str(self.last_seen))
+                else:
+                    misses += 1
+                    if misses >= HEARTBEAT_MISSES:
+                        log.warning("mac stopped answering mid-request")
+                        raise MacAsleep("the Mac stopped answering mid-request (asleep or offline)")
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+
+    async def refresh_description(self) -> None:
+        desc = await self.link.description()
+        if desc and desc != self.store.meta("description"):
+            self.store.set_meta("description", desc)
+            self.register()
+
+    async def drain(self) -> int:
+        """Run queued jobs read-only, oldest first. Stops at the first sign the Mac is gone again."""
+        ran = 0
+        async with self._drain_lock:
+            self.store.expire(self.ttl)
+            for job in self.store.pending():
+                if not self.online:
+                    break
+                attempts = job.attempts + 1
+                self.store.update(job.id, status="running", attempts=attempts)
+                try:
+                    text = await self._watched(self.link.forward(delayed_request(job), job.server, read_only=True))
+                except MacAsleep as exc:
+                    # The Mac went to sleep, not the job's fault: put it back without using up an attempt.
+                    self.store.update(job.id, status="queued", attempts=job.attempts, note=str(exc))
+                    self._went_offline()
+                    break
+                except (MacUnreachable, MacDropped) as exc:
+                    status = "failed" if attempts >= MAX_ATTEMPTS else "queued"
+                    self.store.update(job.id, status=status, note=str(exc),
+                                      finished=time.time() if status == "failed" else None)
+                    self._went_offline()
+                    break
+                self.store.update(job.id, status="done", result=text, note=None, finished=time.time())
+                log.info("ran queued job %s", job.id)
+                ran += 1
+        return ran
+
+    async def watch_forever(self) -> None:
+        while True:
+            try:
+                if await self.check() and self.store.pending():
+                    await self.drain()
+                else:
+                    self.store.expire(self.ttl)
+            except Exception:  # noqa: BLE001 - the watcher must never die
+                log.exception("relay watcher error")
+            await asyncio.sleep(self.poll)
+
+    # ---- serving ------------------------------------------------------------------------------------
+
+    def register(self) -> None:
+        if self._registered:
+            for name in ("forward", "get_result"):
+                with contextlib.suppress(Exception):
+                    self.mcp.remove_tool(name)
+        desc = self.store.meta("description") or DEFAULT_DESCRIPTION
+        self.mcp.add_tool(self.forward, name="forward", description=f"{RELAY_NOTE}\n\n{desc}")
+        self.mcp.add_tool(self.get_result, name="get_result",
+                          description="Collect the answer to a request that `forward` queued while the Mac was "
+                          "offline. Pass the job id it gave you.")
+        self._registered = True
+
+    async def serve_http(self, token: str | None) -> None:
+        import uvicorn
+
+        from .server import BearerAuth
+
+        scfg = self.cfg["relay"]
+        await self.check()
+        self.register()
+        app = self.mcp.streamable_http_app(
+            streamable_http_path=self.cfg["server"]["path"],
+            host=scfg["host"],
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
+        guarded = BearerAuth(app, token) if token else app
+        config = uvicorn.Config(guarded, host=scfg["host"], port=int(scfg["port"]), log_level="info")
+        watcher = asyncio.create_task(self.watch_forever())
+        try:
+            await uvicorn.Server(config).serve()
+        finally:
+            watcher.cancel()

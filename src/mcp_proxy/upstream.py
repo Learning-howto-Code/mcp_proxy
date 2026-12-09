@@ -31,6 +31,8 @@ class ToolInfo:
     description: str
     input_schema: dict[str, Any]
     qualified: str  # name the worker LLM sees, "<server>__<tool>"
+    read_only_hint: bool | None = None  # from the server's ToolAnnotations, if any
+    destructive_hint: bool | None = None
 
     @property
     def summary(self) -> str:
@@ -131,6 +133,7 @@ class Upstream:
         for _ in range(50):
             page = await client.list_tools(cursor=cursor)
             for t in page.tools:
+                ann = getattr(t, "annotations", None)
                 tools.append(
                     ToolInfo(
                         server=self.name,
@@ -138,6 +141,8 @@ class Upstream:
                         description=t.description or "",
                         input_schema=t.input_schema or {"type": "object", "properties": {}},
                         qualified=qualify(self.name, t.name),
+                        read_only_hint=getattr(ann, "read_only_hint", None),
+                        destructive_hint=getattr(ann, "destructive_hint", None),
                     )
                 )
             cursor = page.next_cursor
@@ -181,6 +186,22 @@ class Upstream:
                     self.status = "down"
                 return ToolOutcome(f"tool {tool} failed: {msg}", is_error=True)
         return render_content(result)
+
+    async def ping(self, timeout: float = 10.0) -> bool:
+        """Cheap liveness check for an "up" server; a dead one is marked down so connect() rebuilds it."""
+        if self.status != "up" or self.client is None:
+            return False
+        try:
+            async with self._lock:
+                await asyncio.wait_for(self.client.list_tools(), timeout=timeout)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"stale connection: {_describe_exc(exc)}"
+            log.info("server %s: %s", self.name, self.error)
+            self.status = "down"
+            await self._shutdown_task()
+            self.status = "down"
+            return False
 
     async def _shutdown_task(self) -> None:
         task, self._task = self._task, None

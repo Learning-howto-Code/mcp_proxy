@@ -58,6 +58,7 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument("--stdio", action="store_true", help="stdio, for local MCP clients")
     serve.add_argument("--no-auth", action="store_true", help="HTTP without bearer token (localhost only)")
 
+    sub.add_parser("relay", help="run the always-on relay in front of the Mac proxy (e.g. on a Raspberry Pi)")
     sub.add_parser("list", help="show discovered servers, status and routing")
     sub.add_parser("token", help="print the HTTP bearer token (creates one if missing)")
 
@@ -69,7 +70,17 @@ def main(argv: list[str] | None = None) -> None:
     _setup_logging(args.verbose)
     cfg = load_config(args.config)
 
-    if args.cmd == "list":
+    if args.cmd == "relay":
+        from .config import resolve_secret
+        from .relay import Relay
+
+        token = resolve_secret(cfg["auth"].get("token_env"), cfg["auth"].get("keychain_service"))
+        if not token:
+            parser.error(f"set {cfg['auth'].get('token_env')} (the Mac proxy's bearer token) first")
+        if not cfg["relay"].get("upstream_url"):
+            parser.error("set relay.upstream_url (the Mac proxy's tailnet URL) in the config file first")
+        asyncio.run(Relay(cfg).serve_http(token))
+    elif args.cmd == "list":
         asyncio.run(_list(cfg))
     elif args.cmd == "ask":
         asyncio.run(_ask(cfg, args.request, args.server))
