@@ -1,7 +1,7 @@
 """The librarian: an LLM that files posted notes into the library and picks files for recall.
 
 The model only proposes operations as JSON. Code checks every path and id before anything is written, so a bad or
-manipulated reply can at worst add, change or remove a handful of single-line facts (all recorded in the log).
+manipulated reply can at worst add or change 25 single-line facts and remove 5 (all recorded in the log).
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
@@ -32,8 +32,10 @@ from .store import (
 
 log = logging.getLogger(__name__)
 
-MAX_OPS = 25
+MAX_OPS = 25  # per model reply; a longer reply is filed over more passes, never dropped
 MAX_REMOVES = 5
+MAX_PASSES = 4  # replies asked for per part of a note, when each comes back over MAX_OPS
+CHUNK_CHARS = 6000  # long notes are filed in parts of about this size, split at paragraph breaks
 
 _FOLDERS = "\n".join(f"  {name}/: {desc}" for name, desc in SEED_FOLDERS.items())
 
@@ -129,11 +131,43 @@ class LibrarianOutputError(ValueError):
     """The model's reply could not be used; the post stays in the inbox for another try."""
 
 
+def split_note(text: str, limit: int = CHUNK_CHARS) -> list[str]:
+    """Split a long note into parts of at most `limit` characters, at paragraph breaks, then line breaks."""
+    text = text.strip()
+    if len(text) <= limit:
+        return [text] if text else []
+    pieces: list[str] = []
+    for para in re.split(r"\n\s*\n", text):
+        if len(para) <= limit:
+            pieces.append(para)
+            continue
+        for line in para.splitlines():
+            while len(line) > limit:
+                pieces.append(line[:limit])
+                line = line[limit:]
+            pieces.append(line)
+    parts: list[str] = []
+    current = ""
+    for piece in pieces:
+        if not piece.strip():
+            continue
+        joined = f"{current}\n\n{piece}" if current else piece
+        if len(joined) <= limit:
+            current = joined
+        else:
+            parts.append(current)
+            current = piece
+    if current:
+        parts.append(current)
+    return parts
+
+
 @dataclass
 class FilingResult:
     item_id: str
     applied: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    overflow: int = 0  # operations past MAX_OPS in this reply, left for another pass
 
     def summary(self) -> str:
         lines = [f"Post {self.item_id}:"]
@@ -174,7 +208,8 @@ class Librarian:
 
     # ---- filing ----------------------------------------------------------
 
-    async def propose(self, item: InboxItem, docs: list[Doc]) -> list[dict[str, Any]]:
+    async def propose(self, item: InboxItem, docs: list[Doc], part: str = "",
+                      just_filed: list[str] | None = None) -> list[dict[str, Any]]:
         related = await self.select(item.content, docs)
         context, used = [], 0
         for d in related:
@@ -186,10 +221,14 @@ class Librarian:
         note = item.content
         if len(note) > self.max_note_chars:
             note = note[: self.max_note_chars] + "\n[note truncated]"
+        done = ""
+        if just_filed:
+            done = ("\n\nAlready filed from this note in an earlier pass (do not add these again; file only what is "
+                    "left):\n" + "\n".join(f"- {f}" for f in just_filed[-60:]))
         user = (
             f"Today is {date.today().isoformat()}.\n\nAll files:\n{index_lines(docs)}\n\n"
-            f"Facts already filed in the most related files:\n{chr(10).join(context) or '(none)'}\n\n"
-            f"Note from {item.source}, received {item.received}:\n<note>\n{note}\n</note>"
+            f"Facts already filed in the most related files:\n{chr(10).join(context) or '(none)'}{done}\n\n"
+            f"Note from {item.source}, received {item.received}{part}:\n<note>\n{note}\n</note>"
         )
         messages = [{"role": "system", "content": FILE_SYSTEM}, {"role": "user", "content": user}]
         reply = await self.backend.chat_with_retry(messages, json_mode=True, temperature=0)
@@ -199,12 +238,30 @@ class Librarian:
         return [op for op in ops if isinstance(op, dict)]
 
     async def file(self, library: Library, item: InboxItem) -> FilingResult:
-        """Propose and apply operations for one inbox item. Caller holds the library lock."""
-        docs = library.load_all()
-        ops = await self.propose(item, docs)
-        result = apply_operations(library, ops, source=item.source, item_id=item.id)
-        if result.applied:
-            library.write_index()
+        """Propose and apply operations for one inbox item. Caller holds the library lock.
+
+        A long note is filed in parts. When a reply has more operations than one reply may apply, the rest are
+        asked for again (the model is told what was just filed), so nothing is silently dropped.
+        """
+        result = FilingResult(item_id=item.id)
+        parts = split_note(item.content, max(1000, min(CHUNK_CHARS, self.max_note_chars)))
+        for n, text in enumerate(parts, 1):
+            piece = item if len(parts) == 1 else replace(item, content=text)
+            label = "" if len(parts) == 1 else f" (part {n} of {len(parts)})"
+            filed: list[str] = []
+            for _ in range(MAX_PASSES):
+                ops = await self.propose(piece, library.load_all(), part=label, just_filed=filed or None)
+                step = apply_operations(library, ops, source=item.source, item_id=item.id)
+                result.applied += step.applied
+                result.skipped += step.skipped
+                filed += [a.split("]: ", 1)[1] for a in step.applied if a.startswith("added to ") and "]: " in a]
+                if step.applied:
+                    library.write_index()
+                if not step.overflow:
+                    break
+            else:
+                result.skipped.append(f"{step.overflow} operations{label} still over the limit after {MAX_PASSES} "
+                                      "passes; post the rest again")
         return result
 
 
@@ -227,7 +284,7 @@ def apply_operations(library: Library, ops: list[dict[str, Any]], source: str, i
         return {fact_key(e.text): d.path for d in docs.values() for e in d.entries}
 
     if len(ops) > MAX_OPS:
-        result.skipped.append(f"{len(ops) - MAX_OPS} operations over the limit of {MAX_OPS}")
+        result.overflow = len(ops) - MAX_OPS
         ops = ops[:MAX_OPS]
 
     for op in ops:

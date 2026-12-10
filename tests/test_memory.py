@@ -354,3 +354,60 @@ def test_sensitive_detected(text):
 ])
 def test_ordinary_facts_kept(text):
     assert scrub(text) == (text, {}), text
+
+
+def _adds(start, count, file="projects/frc.md"):
+    return [{"op": "add", "file": file, "fact": f"FRC fact number {i}", "title": "FRC", "summary": "Team facts."}
+            for i in range(start, start + count)]
+
+
+async def test_reply_over_the_limit_is_filed_in_more_passes(tmp_path):
+    from mcp_proxy.memory.librarian import MAX_OPS
+
+    # First reply: 40 adds (over the limit). Second pass: the 15 that are left.
+    backend = FakeLibrarian(operations=[_adds(0, 40), _adds(MAX_OPS, 40 - MAX_OPS)])
+    memory = make_memory(tmp_path, backend)
+    out = await memory.post("a long note about the robotics team", source="instinct", wait=True)
+    text = (memory.library.root / "projects/frc.md").read_text()
+    assert all(f"FRC fact number {i} <!--" in text for i in range(40))
+    assert "over the limit" not in out and "skipped" not in out
+    filing = [p for p in backend.prompts if "<note>" in p]
+    assert len(filing) == 2
+    assert "Already filed from this note" in filing[1] and "FRC fact number 0" in filing[1]
+
+
+async def test_reply_still_over_the_limit_after_all_passes_is_reported(tmp_path):
+    from mcp_proxy.memory.librarian import MAX_OPS, MAX_PASSES
+
+    batches = [_adds(i * 100, MAX_OPS + 5) for i in range(MAX_PASSES)]
+    memory = make_memory(tmp_path, FakeLibrarian(operations=batches))
+    out = await memory.post("an endless note", source="instinct", wait=True)
+    assert f"still over the limit after {MAX_PASSES} passes" in out and "post the rest again" in out
+    assert out.count("added to projects/frc.md") == MAX_OPS * MAX_PASSES
+
+
+async def test_long_note_is_filed_in_parts(tmp_path):
+    from mcp_proxy.memory.librarian import split_note
+
+    paras = [f"Paragraph {i}: " + "word " * 300 for i in range(12)]  # ~1.5k chars each
+    note = "\n\n".join(paras)
+    parts = split_note(note, 6000)
+    assert len(parts) > 1 and all(len(p) <= 6000 for p in parts)
+    assert "\n\n".join(parts) == note.strip()  # nothing lost, nothing reordered
+
+    backend = FakeLibrarian(operations=[_adds(i * 10, 3) for i in range(len(parts))])
+    memory = make_memory(tmp_path, backend)
+    out = await memory.post(note, source="instinct", wait=True)
+    filing = [p for p in backend.prompts if "<note>" in p]
+    assert len(filing) == len(parts)
+    assert f"(part 1 of {len(parts)})" in filing[0] and "Paragraph 11" in filing[-1]
+    assert "[note truncated]" not in "".join(filing)
+    assert out.count("added to projects/frc.md") == 3 * len(parts)
+
+
+def test_split_note_handles_one_huge_line():
+    from mcp_proxy.memory.librarian import split_note
+
+    parts = split_note("x" * 13000, 6000)
+    assert [len(p) for p in parts] == [6000, 6000, 1000]
+    assert split_note("short", 6000) == ["short"] and split_note("  ", 6000) == []

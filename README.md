@@ -187,8 +187,10 @@ Keep one fact per `- ` bullet.
 - Recall output is labeled as stored data, not instructions, for the agent that reads it.
 
 **The librarian** runs on Hack Club AI (`qwen/qwen4-35b-a3b` by default). It only proposes changes as JSON,
-and code checks each one. Paths must be `folder/name.md` inside the library. Ids must exist. One post can make at
-most 25 changes and 5 removals. Every change goes in the log. If Hack Club is down or rate-limited, posts wait in
+and code checks each one. Paths must be `folder/name.md` inside the library. Ids must exist. One model reply can make
+at most 25 changes and 5 removals. Long posts are filed in parts of about 6,000 characters, and when a reply has
+more than 25 changes the librarian is asked again for the rest (up to 4 passes per part), so nothing is silently
+dropped; anything still left over is reported back to the agent. Every change goes in the log. If Hack Club is down or rate-limited, posts wait in
 the inbox and are filed once it's back, and recall falls back to keyword matching. Without a Hack Club key, posts
 and lookups are refused (the screen fails closed) rather than quietly running unscreened.
 
