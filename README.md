@@ -231,11 +231,12 @@ Also: `memory read [path]`, `memory process` (file everything in the inbox now),
 
 The Pi runs `serve --memory-only`: just the three memory tools, with no MCP discovery, no `forward` and no
 Ollama. Every model call goes to Hack Club AI, so a Pi has enough power. Cloud agents connect to it as a second
-MCP server, so memory keeps working when the Mac is asleep or offline:
+MCP server, so memory keeps working when the Mac is asleep or offline. The same Pi also runs the relay
+(see "When the Mac is offline"), so the two get different Funnel ports:
 
 ```
-cloud agent ─┬─▶ https://<mac>.<tailnet>.ts.net/mcp  forward            (Mac: messages, calendar, music, printer)
-             └─▶ https://<pi>.<tailnet>.ts.net/mcp   memory_*           (Pi: library + nightly git push)
+cloud agent ─┬─▶ https://<pi>.<tailnet>.ts.net/mcp       forward, get_result  (relay :8766 → Mac, tailnet only)
+             └─▶ https://<pi>.<tailnet>.ts.net:8443/mcp  memory_*             (Pi: library + nightly git push)
 ```
 
 On the Pi (Raspberry Pi OS 64-bit, Python 3.11 or newer), clone this repo and run the installer. It makes the
@@ -254,7 +255,8 @@ mkdir -p ~/.config/mcp-proxy
 micro ~/.config/mcp-proxy/.env
 ```
 
-Put `HCAI_KEY=...` in that file, then:
+Put `HCAI_KEY=...` in that file (and `MCP_PROXY_TOKEN=...` if the relay runs here too, so both servers take the
+Mac's token), then:
 
 ```bash
 ./deploy/pi/install.sh
@@ -267,10 +269,17 @@ Bring the library over. If it already has a private repo, clone that; otherwise 
 git clone git@github.com:<you>/memory-library.git ~/memory-library
 ```
 
-Expose it and get the token for the cloud agent:
+If the relay runs on the Pi too, add its section to `~/.config/mcp-proxy/config.yaml`:
+
+```yaml
+relay:
+  upstream_url: https://<mac-name>.<tailnet>.ts.net/mcp
+```
+
+Expose the library on Funnel port 8443 (443 is the relay's) and get the token for the cloud agent:
 
 ```bash
-sudo tailscale funnel --bg 8765
+tailscale funnel --bg --https=8443 8765
 ```
 
 ```bash
