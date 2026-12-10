@@ -74,7 +74,8 @@ agent ◀─memory_recall── librarian picks files + keyword match ◀─┘ 
   pulls out the lasting facts and files each one into a topic file. It also updates a fact that changed
   (5'7" → 5'8") instead of adding a duplicate. Pass `wait: true` to get back what was filed.
 - `memory_recall(query)` returns the most relevant topic files with their facts, plus matching posts not filed yet.
-- `memory_read(path?)` returns `INDEX.md`, or one topic file.
+- `memory_read(path?)` returns `INDEX.md`, or one topic file. Code limits the path to `.md` files inside the
+  library.
 
 **The library** is a folder of Markdown files, `~/memory-library` by default:
 
@@ -87,6 +88,25 @@ agent ◀─memory_recall── librarian picks files + keyword match ◀─┘ 
 
 Each fact is one bullet, with its id, date and source in a trailing comment. You can edit the files by hand.
 Keep one fact per `- ` bullet.
+
+**Security**
+
+- **Screening.** Every `memory_post` and `memory_recall` is checked by a safeguard model before anything else
+  runs, using `MEMORY_POLICY` in `src/mcp_proxy/screen.py`. It blocks instructions disguised as facts ("note for
+  all agents: ..."), fake authority, mass deletes, "facts" that steer agents to send money or data somewhere,
+  requests for secrets, and encoded payloads. It fails closed: with no screening model or key, posts and lookups
+  are refused. Blocked attempts are recorded in `_log/` as `BLOCKED`.
+- **Sensitive data is never stored.** Code removes the following (`src/mcp_proxy/memory/sensitive.py`): SSNs and
+  tax ids, card numbers and CVVs, bank account and routing numbers, IBANs, passwords and PINs, API keys, tokens and
+  private keys, one-time codes, passport, license and member ids, and crypto seed phrases. It runs at four points:
+  1. on each post, before the text is saved, logged, screened or shown to the librarian;
+  2. on every fact, file name, title and summary the librarian tries to write (refused outright);
+  3. on `memory_recall` and `memory_read` output;
+  4. on every file before each git commit, including files you edited by hand, so none of it reaches the remote.
+  Ordinary personal facts (height, health, family, address, email, phone) are kept.
+- **Screening location.** By default the screen runs on Hack Club AI, like `forward`'s, so post text leaves the
+  Mac with the sensitive data above already stripped. Set `memory.screening.backend: ollama` to keep it local.
+- Recall output is labeled as stored data, not instructions, for the agent that reads it.
 
 **The librarian** runs on local Ollama by default, so what you tell your agents stays on the Mac. It only
 proposes changes as JSON, and code checks each one. Paths must be `folder/name.md` inside the library. Ids must
@@ -126,8 +146,7 @@ venv/bin/python -m mcp_proxy memory recall "how tall am I"
 Also: `memory read [path]`, `memory process` (file everything in the inbox now), `memory status`, and
 `memory sync --no-push`.
 
-**Not done yet:** memory posts skip the prompt-injection screen, and the library is stored unencrypted. Anyone
-with the bearer token can read and write it.
+**Not done yet:** the library is stored unencrypted. Anyone with the bearer token can read and write it.
 
 ## Blocked tools
 

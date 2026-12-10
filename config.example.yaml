@@ -74,6 +74,13 @@ memory:
   recall:
     max_files: 6
     max_chars: 12000
+  screening:
+    # Every memory_post and memory_recall is checked for prompt injection first; fails closed.
+    # hackclub: same model and key as `screening` above. Post text goes to Hack Club (after SSNs, card and
+    #           bank numbers, passwords and keys are stripped).
+    # ollama:   stays on this Mac; needs a local safeguard model (ollama pull gpt-oss-safeguard:20b).
+    backend: hackclub
+    model: null
   git:
     remote: origin
     branch: main

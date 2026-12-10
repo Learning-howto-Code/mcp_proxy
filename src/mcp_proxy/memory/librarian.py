@@ -15,6 +15,7 @@ from typing import Any
 
 from ..config import resolve_secret
 from ..llm import BackendError, ChatBackend
+from .sensitive import find_sensitive, scrub
 from .store import (
     SEED_FOLDERS,
     Doc,
@@ -53,7 +54,9 @@ Rules:
   infra team". Include dates when the note gives them.
 - Keep lasting information: traits, preferences, people and relationships, plans, decisions, project status,
   routines, and anything another agent will need later. Skip small talk, one-off requests and passing moods.
-- Never store passwords, API keys, tokens, security codes or full card or account numbers.
+- Never store SSNs or tax ids, card, bank account or routing numbers, passwords, PINs, API keys, tokens, one-time
+  codes, passport or license numbers, or seed phrases. Code removes these before you see the note and refuses
+  facts that contain them. Text like [ssn removed] marks something already removed: do not file facts about it.
 - Use an existing file when one fits. Otherwise make a new one: lowercase-with-hyphens, folder/name.md, at most
   three levels. One person per file in people/ (people/sam-lee.md), one project per file in projects/.
   Folders to start from:
@@ -231,6 +234,12 @@ def apply_operations(library: Library, ops: list[dict[str, Any]], source: str, i
         kind = str(op.get("op", "")).lower()
         fact = clean_fact(str(op.get("fact", "")))
         try:
+            # Hard rule, whatever the model says: no sensitive identifier is written to the library.
+            for label, value in (("fact", fact), ("file name", str(op.get("file", "")))):
+                hits = find_sensitive(value)
+                if hits:
+                    kinds = ", ".join(sorted({h.kind for h in hits}))
+                    raise LibraryError(f"refused a {label} containing sensitive data ({kinds})")
             if kind == "add":
                 if not fact:
                     raise LibraryError("add without a fact")
@@ -241,10 +250,12 @@ def apply_operations(library: Library, ops: list[dict[str, Any]], source: str, i
                     continue
                 doc = docs.get(path)
                 if doc is None:
-                    doc = docs[path] = new_doc(path, op.get("title"), op.get("summary"))
+                    title = scrub(str(op.get("title") or ""))[0]
+                    summary = scrub(str(op.get("summary") or ""))[0]
+                    doc = docs[path] = new_doc(path, title, summary)
                     result.applied.append(f"created {path} ({doc.title})")
                 elif not doc.summary and op.get("summary"):
-                    doc.summary = clean_fact(str(op["summary"]))
+                    doc.summary = clean_fact(scrub(str(op["summary"]))[0])
                 entry = Entry(id=new_id(), text=fact, meta={"added": today, "source": _meta_value(source)})
                 # Keep facts together: insert after the last fact, or at the end.
                 last = max((i for i, b in enumerate(doc.body) if isinstance(b, Entry)), default=None)

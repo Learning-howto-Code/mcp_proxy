@@ -102,6 +102,10 @@ DEFAULTS: dict[str, Any] = {
             "context_chars": 8000,
         },
         "recall": {"max_files": 6, "max_chars": 12000},
+        # Every memory_post and memory_recall is screened for prompt injection first (fails closed).
+        # hackclub uses the same model and key as `screening`; ollama keeps posts on this Mac (needs a local
+        # safeguard model, e.g. `ollama pull gpt-oss-safeguard:20b`).
+        "screening": {"backend": "hackclub", "model": None, "timeout": 60},
         "git": {
             "remote": "origin",
             "branch": "main",

@@ -389,6 +389,28 @@ class Library:
 
     # ---- intake log ---------------------------------------------------
 
+    def log_blocked(self, kind: str, source: str, text: str, reason: str) -> None:
+        """Record a post or lookup the screen refused (first 500 characters, quoted)."""
+        log = self.root / LOG / f"{datetime.now():%Y-%m}.md"
+        quoted = "\n".join(f"> {line}" if line else ">" for line in text[:500].splitlines())
+        lines = [f"## {now_iso()} · {clean_fact(source)} · BLOCKED {kind}", "", quoted, "", f"- reason: {reason}"]
+        existing = log.read_text(encoding="utf-8") if log.exists() else f"# Intake log {datetime.now():%Y-%m}\n"
+        atomic_write(log, existing.rstrip() + "\n\n" + "\n".join(lines) + "\n")
+
+    def scrub_files(self, scrubber: Any) -> dict[str, str]:
+        """Run `scrubber(text) -> (text, counts)` over every .md file; rewrite the ones that change."""
+        changed: dict[str, str] = {}
+        for p in sorted(self.root.rglob("*.md")):
+            rel = p.relative_to(self.root).as_posix()
+            if rel.startswith(".git/"):
+                continue
+            text = p.read_text(encoding="utf-8")
+            cleaned, counts = scrubber(text)
+            if counts:
+                atomic_write(p, cleaned)
+                changed[rel] = ", ".join(f"{n} {k}" for k, n in sorted(counts.items()))
+        return changed
+
     def log_intake(self, item: InboxItem, applied: list[str], note: str = "") -> None:
         log = self.root / LOG / f"{datetime.now():%Y-%m}.md"
         quoted = "\n".join(f"> {line}" if line else ">" for line in item.content.splitlines())

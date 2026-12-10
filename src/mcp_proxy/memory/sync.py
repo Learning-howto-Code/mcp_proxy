@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .sensitive import scrub
 from .store import Library
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,25 @@ def _git_settings(cfg: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _commit_all(library: Library, s: dict[str, str], message: str) -> tuple[bool, dict[str, str]]:
+    """Scrub, stage and commit everything. Every commit goes through here, so nothing sensitive enters history.
+
+    Caller holds the library lock. Returns (committed, {path: what was removed}).
+    """
+    root = library.root
+    # Last line of defence before anything leaves the Mac: strip sensitive data from every file, including ones
+    # edited by hand since the last snapshot.
+    scrubbed = library.scrub_files(scrub)
+    for path, what in scrubbed.items():
+        log.warning("removed sensitive data from %s before commit: %s", path, what)
+    git(root, "add", "-A")
+    if git(root, "diff", "--cached", "--quiet", check=False).returncode == 0:
+        return False, scrubbed
+    stat = git(root, "diff", "--cached", "--shortstat").stdout.strip()
+    git(root, "commit", "-m", f"{message}\n\n{stat}", author=(s["author_name"], s["author_email"]))
+    return True, scrubbed
+
+
 def init_repo(library: Library, cfg: dict[str, Any], remote_url: str | None = None) -> str:
     """Create the library folder and its git repo, and point the remote at `remote_url` if given."""
     s = _git_settings(cfg)
@@ -56,10 +76,11 @@ def init_repo(library: Library, cfg: dict[str, Any], remote_url: str | None = No
             git(root, "remote", "add", s["remote"], remote_url)
         notes.append(f"remote {s['remote']} -> {remote_url}")
     with library.lock():
-        git(root, "add", "-A")
-        if git(root, "diff", "--cached", "--quiet", check=False).returncode != 0:
-            git(root, "commit", "-m", "Set up memory library", author=(s["author_name"], s["author_email"]))
+        committed, scrubbed = _commit_all(library, s, "Set up memory library")
+        if committed:
             notes.append("made the first commit")
+        if scrubbed:
+            notes.append(f"removed sensitive data from {', '.join(sorted(scrubbed))}")
     return "; ".join(notes) or f"{root} is already set up"
 
 
@@ -70,13 +91,10 @@ def sync(library: Library, cfg: dict[str, Any], push: bool = True, attempts: int
     if not (root / ".git").exists():
         raise SyncError(f"{root} is not a git repo yet; run: mcp-proxy memory init --remote <url>")
     with library.lock():
-        git(root, "add", "-A")
-        changed = git(root, "diff", "--cached", "--quiet", check=False).returncode != 0
-        if changed:
-            stat = git(root, "diff", "--cached", "--shortstat").stdout.strip()
-            message = f"Library snapshot {datetime.now():%Y-%m-%d %H:%M}\n\n{stat}"
-            git(root, "commit", "-m", message, author=(s["author_name"], s["author_email"]))
+        changed, scrubbed = _commit_all(library, s, f"Library snapshot {datetime.now():%Y-%m-%d %H:%M}")
     result = "committed a new snapshot" if changed else "no changes since the last snapshot"
+    if scrubbed:
+        result += f" (removed sensitive data from {', '.join(sorted(scrubbed))})"
     if not push:
         return result
     if s["remote"] not in git(root, "remote").stdout.split():
