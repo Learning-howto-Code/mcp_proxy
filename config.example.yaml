@@ -60,3 +60,30 @@ worker:
   connect_timeout: 45
   max_output_chars_per_call: 4000
   max_output_chars_total: 20000
+
+memory:
+  # On the Mac, set enabled: false if the library runs on the Pi (see deploy/pi/), so there is only one library.
+  # Shared memory library: agents call memory_post / memory_recall / memory_read; a librarian model files posts
+  # into Markdown topic files. The folder is a git repo that `mcp-proxy memory sync` pushes nightly.
+  enabled: true
+  path: ~/memory-library
+  inbox_scan_seconds: 60     # how often the server re-checks the inbox for posts it could not file yet
+  librarian:
+    backend: hackclub        # Hack Club AI, so the librarian also runs on the Pi; ollama runs it on this Mac
+    model: null              # defaults to the backend's model
+    max_attempts: 3          # unusable replies before a post moves to _inbox/failed/
+  recall:
+    max_files: 6
+    max_chars: 12000
+  screening:
+    # Every memory_post and memory_recall is checked for prompt injection first; fails closed.
+    # hackclub: same model and key as `screening` above. Post text goes to Hack Club (after SSNs, card and
+    #           bank numbers, passwords and keys are stripped).
+    # ollama:   runs on this machine; needs a local safeguard model (ollama pull gpt-oss-safeguard:20b).
+    backend: hackclub
+    model: null
+  git:
+    remote: origin
+    branch: main
+    author_name: Librarian
+    author_email: librarian@mcp-proxy.local

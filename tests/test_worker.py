@@ -92,7 +92,7 @@ def allow_all() -> Screener:
 
 def proxy_with(pool, local, remote, screener=None, cfg=None) -> Proxy:
     return Proxy(_deep_merge(DEFAULTS, cfg or {}), pool=pool, backends=(local, remote),
-                 screener=screener if screener is not None else allow_all())
+                 screener=screener if screener is not None else allow_all(), memory=None)
 
 
 async def test_pool_lists_tools(pool):
