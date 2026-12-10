@@ -186,7 +186,7 @@ Keep one fact per `- ` bullet.
   `memory.librarian` and `memory.screening` runs them on the local machine instead (not possible on the Pi).
 - Recall output is labeled as stored data, not instructions, for the agent that reads it.
 
-**The librarian** runs on Hack Club AI (`qwen/qwen4-35b-a3b` by default). It only proposes changes as JSON,
+**The librarian** runs on Hack Club AI (`deepseek/deepseek-v4-pro` by default). It only proposes changes as JSON,
 and code checks each one. Paths must be `folder/name.md` inside the library. Ids must exist. One model reply can make
 at most 25 changes and 5 removals. Long posts are filed in parts of about 6,000 characters, and when a reply has
 more than 25 changes the librarian is asked again for the rest (up to 4 passes per part), so nothing is silently

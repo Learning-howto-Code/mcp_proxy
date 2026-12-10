@@ -60,6 +60,7 @@ class ChatBackend:
         private: bool = False,
         timeout: float = 120,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_tokens: int | None = None,
     ):
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -68,6 +69,9 @@ class ChatBackend:
         self.private = private
         self.timeout = timeout
         self._transport = transport
+        # Hack Club AI checks a request against the spending limit using its worst-case cost, which without
+        # max_tokens is the model's full output length; a cap keeps pricier models from failing with HTTP 402.
+        self.max_tokens = int(max_tokens) if max_tokens else None
         if private:
             assert_local(base_url, model)
 
@@ -91,6 +95,8 @@ class ChatBackend:
             body["tool_choice"] = "auto"
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        if self.max_tokens:
+            body["max_tokens"] = self.max_tokens
         async with self._client() as client:
             resp = await client.post(f"{self.base_url}/chat/completions", json=body)
         if resp.status_code >= 400:
@@ -162,7 +168,8 @@ def build_backends(cfg: dict[str, Any]) -> tuple[ChatBackend, ChatBackend | None
     if h.get("enabled", True):
         key = resolve_secret(h.get("api_key_env"), h.get("keychain_service"))
         if key:
-            remote = ChatBackend("hackclub", h["base_url"], h["model"], api_key=key, timeout=h.get("timeout", 120))
+            remote = ChatBackend("hackclub", h["base_url"], h["model"], api_key=key, timeout=h.get("timeout", 120),
+                                 max_tokens=h.get("max_tokens"))
         else:
             log.warning("Hack Club AI enabled but no API key found; public work will run on Ollama")
     return local, remote

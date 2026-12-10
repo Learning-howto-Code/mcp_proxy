@@ -182,6 +182,7 @@ def build_screener(cfg: dict[str, Any]) -> Screener | None:
         scfg.get("model", "openai/gpt-oss-safeguard-20b"),
         api_key=key,
         timeout=float(scfg.get("timeout", 30)),
+        max_tokens=scfg.get("max_tokens", 2048),
     )
     return Screener(backend)
 

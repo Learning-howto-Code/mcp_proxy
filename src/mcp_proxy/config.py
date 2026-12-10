@@ -73,15 +73,18 @@ DEFAULTS: dict[str, Any] = {
         "hackclub": {
             "enabled": True,
             "base_url": "https://ai.hackclub.com/proxy/v1",
-            "model": "qwen/qwen4-35b-a3b",
+            "model": "deepseek/deepseek-v4-pro",
             "api_key_env": "HCAI_KEY",
             "keychain_service": "mcp-proxy-hackclub",
             "timeout": 120,
+            # Output cap per request. Hack Club prices a request at its worst case before running it, so without
+            # a cap some models are refused with HTTP 402 (spending limit). Leaves room for reasoning models.
+            "max_tokens": 8192,
         },
     },
     # Every `forward` request is screened for prompt injection on Hack Club AI before anything else runs.
     # Uses the hackclub base_url and key. Fails closed: no key, an error or an unclear verdict blocks the request.
-    "screening": {"model": "openai/gpt-oss-safeguard-20b", "timeout": 30},
+    "screening": {"model": "openai/gpt-oss-safeguard-20b", "timeout": 30, "max_tokens": 2048},
     # Servers whose tool output has contact details redacted (ALWAYS_LOCAL servers are always included).
     "redact": {"servers": ["mac-messages"]},
     # Settings for `mcp-proxy relay`, the always-on relay that runs on another machine (a Raspberry Pi).

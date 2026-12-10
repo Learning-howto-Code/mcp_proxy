@@ -22,6 +22,7 @@ screening:
   # The request text is sent to Hack Club, even for private servers. Fails closed: no key, an error or an
   # unclear verdict blocks the request.
   model: openai/gpt-oss-safeguard-20b
+  max_tokens: 2048
   timeout: 30
 
 redact:
@@ -50,9 +51,10 @@ backends:
   hackclub:
     enabled: true
     base_url: https://ai.hackclub.com/proxy/v1
-    model: qwen/qwen4-35b-a3b
+    model: deepseek/deepseek-v4-pro
     api_key_env: HCAI_KEY          # read from env or the project .env
     keychain_service: mcp-proxy-hackclub
+    max_tokens: 8192               # output cap; without one Hack Club may refuse pricier models (HTTP 402)
 
 worker:
   max_steps: 8

@@ -16,7 +16,7 @@ auth:
 backends:
   hackclub:
     base_url: https://ai.hackclub.com/proxy/v1
-    model: qwen/qwen4-35b-a3b
+    model: deepseek/deepseek-v4-pro
     api_key_env: HCAI_KEY
 
 screening:

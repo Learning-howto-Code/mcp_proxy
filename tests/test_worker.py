@@ -283,3 +283,31 @@ async def test_worker_prompt_has_current_date(pool):
     await proxy_with(pool, local, remote).forward("what's on tomorrow")
     system = local.requests[1]["messages"][0]["content"]
     assert f"Current local date and time: {datetime.now().astimezone():%A %Y-%m-%d}" in system
+
+
+async def test_max_tokens_sent_only_when_set(monkeypatch):
+    from mcp_proxy.llm import build_backends
+    from mcp_proxy.memory.librarian import build_librarian_backend
+    from mcp_proxy.screen import build_screener
+
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    capped = ChatBackend("hackclub", "https://ai.hackclub.com/proxy/v1", "m", api_key="k", max_tokens=8192,
+                         transport=httpx.MockTransport(handler))
+    plain = ChatBackend("ollama", "http://localhost:11434/v1", "qwen3:4b", private=True,
+                        transport=httpx.MockTransport(handler))
+    await capped.chat([{"role": "user", "content": "hi"}])
+    await plain.chat([{"role": "user", "content": "hi"}])
+    assert bodies[0]["max_tokens"] == 8192 and "max_tokens" not in bodies[1]
+
+    # Defaults reach every Hack Club backend: worker, screener, librarian. Ollama stays uncapped.
+    monkeypatch.setenv("HCAI_KEY", "test-key")
+    cfg = _deep_merge(DEFAULTS, {"backends": {"hackclub": {"keychain_service": None}}})
+    local, remote = build_backends(cfg)
+    assert remote.max_tokens == 8192 and local.max_tokens is None
+    assert build_screener(cfg).backend.max_tokens == 2048
+    assert build_librarian_backend(cfg).max_tokens == 8192

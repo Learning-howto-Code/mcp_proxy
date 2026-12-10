@@ -378,5 +378,6 @@ def build_librarian_backend(cfg: dict[str, Any]) -> ChatBackend:
     if not key:
         log.error("no Hack Club AI key (%s): the librarian cannot file posts until one is set", h.get("api_key_env"))
     return ChatBackend("hackclub-librarian", h.get("base_url", "https://ai.hackclub.com/proxy/v1"),
-                       lcfg.get("model") or h.get("model", "qwen/qwen4-35b-a3b"), api_key=key,
-                       timeout=float(lcfg.get("timeout", h.get("timeout", 120))))
+                       lcfg.get("model") or h.get("model", "deepseek/deepseek-v4-pro"), api_key=key,
+                       timeout=float(lcfg.get("timeout", h.get("timeout", 120))),
+                       max_tokens=lcfg.get("max_tokens") or h.get("max_tokens"))
