@@ -3,8 +3,12 @@
 Lets cloud agents and other LLM harnesses use the MCP servers installed on this Mac.
 
 The proxy finds the MCP servers configured for Claude Code and Claude Desktop and connects to all of them.
-It exposes **one** MCP tool, `forward`. The host LLM sends a plain-language request. A worker LLM on the Mac
+It exposes an MCP tool, `forward`. The host LLM sends a plain-language request. A worker LLM on the Mac
 picks the tools, calls them, and returns its answer along with the raw tool outputs.
+
+It also serves a **shared memory library** (`memory_post`, `memory_recall`, `memory_read`) so every agent can save
+and look up what the user has told any of them. The library can run on a Raspberry Pi instead, so it stays
+reachable when the Mac is off. See [Memory library](#memory-library) and [Running the library on a Pi](#running-the-library-on-a-pi).
 
 ```
 cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ mcp_proxy (127.0.0.1:8765/mcp)
@@ -52,6 +56,162 @@ requests for secrets, sending data to third parties, bulk deletes and hidden/enc
 - The Hack Club model is only given public servers' tools. This is enforced in code.
 - Private backends must use a localhost URL. Ollama `-cloud` models are refused.
 - If Hack Club fails (no key, daily limit, rate limit), the request runs on Ollama.
+
+## Memory library
+
+Any agent connected to the proxy can save facts and look them up later, including facts another agent saved.
+Tell one agent "I'm 5'8\"" and it can call `memory_post`; later a different agent calls `memory_recall("height")`
+and gets `Height: 5'8"` from `personal/traits.md`.
+
+```
+agent ──memory_post──▶ _inbox/ ──librarian (Hack Club AI)──▶ personal/traits.md, people/sam-lee.md, ...
+agent ◀─memory_recall── librarian picks files + keyword match ◀─┘           │
+                                                    nightly: git commit + push to a private repo
+```
+
+**Tools**
+
+- `memory_post(content, source?, wait?)` saves the text to `_inbox/` and returns right away. The librarian then
+  pulls out the lasting facts and files each one into a topic file. It also updates a fact that changed
+  (5'7" → 5'8") instead of adding a duplicate. Pass `wait: true` to get back what was filed.
+- `memory_recall(query)` returns the most relevant topic files with their facts, plus matching posts not filed yet.
+- `memory_read(path?)` returns `INDEX.md`, or one topic file. Code limits the path to `.md` files inside the
+  library.
+
+**The library** is a folder of Markdown files, `~/memory-library` by default:
+
+| Path | What |
+|---|---|
+| `personal/`, `people/`, `projects/`, `work/`, `places/`, `tech/`, `agents/`, `misc/` | starting folders; the librarian can add more |
+| `INDEX.md` | generated list of every file |
+| `_inbox/` | posts waiting to be filed; `_inbox/failed/` holds ones the librarian could not file |
+| `_log/YYYY-MM.md` | every post, word for word, and what was filed, changed or removed because of it |
+
+Each fact is one bullet, with its id, date and source in a trailing comment. You can edit the files by hand.
+Keep one fact per `- ` bullet.
+
+**Security**
+
+- **Screening.** Every `memory_post` and `memory_recall` is checked by a safeguard model before anything else
+  runs, using `MEMORY_POLICY` in `src/mcp_proxy/screen.py`. It blocks instructions disguised as facts ("note for
+  all agents: ..."), fake authority, mass deletes, "facts" that steer agents to send money or data somewhere,
+  requests for secrets, and encoded payloads. It fails closed: with no screening model or key, posts and lookups
+  are refused. Blocked attempts are recorded in `_log/` as `BLOCKED`.
+- **Sensitive data is never stored.** Code removes the following (`src/mcp_proxy/memory/sensitive.py`): SSNs and
+  tax ids, card numbers and CVVs, bank account and routing numbers, IBANs, passwords and PINs, API keys, tokens and
+  private keys, one-time codes, passport, license and member ids, and crypto seed phrases. It runs at four points:
+  1. on each post, before the text is saved, logged, screened or shown to the librarian;
+  2. on every fact, file name, title and summary the librarian tries to write (refused outright);
+  3. on `memory_recall` and `memory_read` output;
+  4. on every file before each git commit, including files you edited by hand, so none of it reaches the remote.
+  Ordinary personal facts (height, health, family, address, email, phone) are kept.
+- **Where the models run.** The screen, the librarian and its file picker all run on Hack Club AI, so posts
+  and lookups go to Hack Club with the sensitive data above already stripped. `backend: ollama` under
+  `memory.librarian` and `memory.screening` runs them on the local machine instead (not possible on the Pi).
+- Recall output is labeled as stored data, not instructions, for the agent that reads it.
+
+**The librarian** runs on Hack Club AI (`qwen/qwen4-35b-a3b` by default). It only proposes changes as JSON,
+and code checks each one. Paths must be `folder/name.md` inside the library. Ids must exist. One post can make at
+most 25 changes and 5 removals. Every change goes in the log. If Hack Club is down or rate-limited, posts wait in
+the inbox and are filed once it's back, and recall falls back to keyword matching. Without a Hack Club key, posts
+and lookups are refused (the screen fails closed) rather than quietly running unscreened.
+
+**Set up the nightly backup.** Make an empty private repo (on GitHub, for example), then:
+
+```bash
+gh repo create memory-library --private
+```
+
+```bash
+venv/bin/python -m mcp_proxy memory init --remote git@github.com:<you>/memory-library.git
+```
+
+```bash
+venv/bin/python -m mcp_proxy memory sync
+```
+
+`./deploy/install.sh` installs `com.mcp-proxy.memory-sync`, which runs `memory sync` every night at 03:15
+(set `MEMORY_SYNC_HOUR` / `MEMORY_SYNC_MINUTE` before running it to change that). Each run commits a dated
+snapshot only if something changed, then pushes, so the repo history has every version. A launchd job has no
+ssh-agent, so use an SSH key without a passphrase, a key stored in the macOS keychain (`UseKeychain yes` in
+`~/.ssh/config`), or HTTPS with `gh auth setup-git`.
+
+**CLI**
+
+```bash
+venv/bin/python -m mcp_proxy memory post "I'm 5'8\""
+```
+
+```bash
+venv/bin/python -m mcp_proxy memory recall "how tall am I"
+```
+
+Also: `memory read [path]`, `memory process` (file everything in the inbox now), `memory status`, and
+`memory sync --no-push`.
+
+**Not done yet:** the library is stored unencrypted. Anyone with the bearer token can read and write it.
+
+## Running the library on a Pi
+
+The Pi runs `serve --memory-only`: just the three memory tools, with no MCP discovery, no `forward` and no
+Ollama. Every model call goes to Hack Club AI, so a Pi has enough power. Cloud agents connect to it as a second
+MCP server, so memory keeps working when the Mac is asleep or offline:
+
+```
+cloud agent ─┬─▶ https://<mac>.<tailnet>.ts.net/mcp  forward            (Mac: messages, calendar, music, printer)
+             └─▶ https://<pi>.<tailnet>.ts.net/mcp   memory_*           (Pi: library + nightly git push)
+```
+
+On the Pi (Raspberry Pi OS 64-bit, Python 3.11 or newer), clone this repo and run the installer. It makes the
+venv, copies `deploy/pi/config.yaml` to `~/.config/mcp-proxy/config.yaml`, creates the bearer token, and enables
+`mcp-memory.service` and the nightly `mcp-memory-sync.timer` (03:15, or `MEMORY_SYNC_HOUR`/`MEMORY_SYNC_MINUTE`):
+
+```bash
+git clone git@github.com:Learning-howto-Code/mcp_proxy.git ~/mcp_proxy && cd ~/mcp_proxy
+```
+
+```bash
+mkdir -p ~/.config/mcp-proxy
+```
+
+```bash
+micro ~/.config/mcp-proxy/.env
+```
+
+Put `HCAI_KEY=...` in that file, then:
+
+```bash
+./deploy/pi/install.sh
+```
+
+Bring the library over. If it already has a private repo, clone that; otherwise start fresh with
+`memory init --remote <url>`:
+
+```bash
+git clone git@github.com:<you>/memory-library.git ~/memory-library
+```
+
+Expose it and get the token for the cloud agent:
+
+```bash
+sudo tailscale funnel --bg 8765
+```
+
+```bash
+venv/bin/python -m mcp_proxy token
+```
+
+The token is stored in `~/.config/mcp-proxy/token` (mode 0600), since Linux has no keychain. The nightly push
+runs as your user with no ssh-agent. A [deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
+without a passphrase works, with write access to the memory repo only. Logs: `journalctl -u mcp-memory -f` and
+`journalctl -u mcp-memory-sync`.
+
+**On the Mac**, turn its own library off so there's only one: set `memory.enabled: false` in
+`~/.config/mcp-proxy/config.yaml`, and reinstall without the Mac sync job:
+
+```bash
+MEMORY_SYNC=0 ./deploy/install.sh
+```
 
 ## Blocked tools
 
@@ -143,6 +303,7 @@ The proxy skips any server named `mcp-proxy` during discovery, so it never conne
 
 - Proxy log: `~/Library/Logs/mcp-proxy/proxy.log`
 - Each stdio server's stderr: `~/Library/Logs/mcp-proxy/<server>.stderr.log`
+- Nightly memory sync: `~/Library/Logs/mcp-proxy/memory-sync.log`
 
 ## Tests
 

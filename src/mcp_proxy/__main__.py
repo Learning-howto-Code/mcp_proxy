@@ -1,4 +1,4 @@
-"""CLI: `python -m mcp_proxy serve|list|ask|token`."""
+"""CLI: `python -m mcp_proxy serve|list|ask|token|memory`."""
 
 from __future__ import annotations
 
@@ -46,6 +46,54 @@ async def _ask(cfg: dict, request: str, server: str | None) -> None:
         print(await proxy.forward(request, server))
 
 
+async def _memory_async(cfg: dict, args: argparse.Namespace) -> str:
+    from .memory import Memory
+
+    memory = Memory(cfg)
+    if args.memory_cmd == "post":
+        text = args.text if args.text != "-" else sys.stdin.read()
+        return await memory.post(text, source=args.source, wait=not args.no_wait)
+    if args.memory_cmd == "recall":
+        return await memory.recall(args.query)
+    if args.memory_cmd == "process":
+        results = await memory.process_inbox()
+        left = len(memory.library.inbox())
+        lines = [r.summary() for r in results] or ["No posts were filed."]
+        if left:
+            lines.append(f"{left} post(s) still in the inbox (is the librarian model running?).")
+        return "\n".join(lines)
+    raise ValueError(args.memory_cmd)
+
+
+def _memory(cfg: dict, args: argparse.Namespace) -> None:
+    from .memory import Library
+    from .memory.sync import SyncError, init_repo, sync
+
+    library = Library(cfg["memory"]["path"])
+    try:
+        if args.memory_cmd == "init":
+            print(init_repo(library, cfg, remote_url=args.remote))
+        elif args.memory_cmd == "sync":
+            library.ensure()
+            print(sync(library, cfg, push=not args.no_push))
+        elif args.memory_cmd == "read":
+            library.ensure()
+            print(library.read_text(args.path or ""))
+        elif args.memory_cmd == "status":
+            library.ensure()
+            docs = library.load_all()
+            print(f"library: {library.root}")
+            print(f"files:   {len(docs)} ({sum(len(d.entries) for d in docs)} facts)")
+            print(f"inbox:   {len(library.inbox())} waiting, "
+                  f"{len(list((library.root / '_inbox' / 'failed').glob('*.md')))} failed")
+            print(f"git:     {'yes' if (library.root / '.git').exists() else 'no (run: memory init --remote <url>)'}")
+        else:
+            print(asyncio.run(_memory_async(cfg, args)))
+    except (SyncError, ValueError, TimeoutError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mcp-proxy")
     parser.add_argument("--config", type=Path, help="config file (default ~/.config/mcp-proxy/config.yaml)")
@@ -57,6 +105,8 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument("--http", action="store_true", help="streamable HTTP (default)")
     mode.add_argument("--stdio", action="store_true", help="stdio, for local MCP clients")
     serve.add_argument("--no-auth", action="store_true", help="HTTP without bearer token (localhost only)")
+    serve.add_argument("--memory-only", action="store_true",
+                       help="serve only the memory tools, with no MCP discovery or forward (for the Pi)")
 
     sub.add_parser("list", help="show discovered servers, status and routing")
     sub.add_parser("token", help="print the HTTP bearer token (creates one if missing)")
@@ -64,6 +114,23 @@ def main(argv: list[str] | None = None) -> None:
     ask = sub.add_parser("ask", help="run one request through the worker and print the result")
     ask.add_argument("request")
     ask.add_argument("--server", help="skip routing; comma-separated server names")
+
+    mem = sub.add_parser("memory", help="shared memory library")
+    msub = mem.add_subparsers(dest="memory_cmd", required=True)
+    m_init = msub.add_parser("init", help="create the library and its git repo")
+    m_init.add_argument("--remote", help="private git remote URL to push snapshots to")
+    m_post = msub.add_parser("post", help="give the librarian something to file ('-' reads stdin)")
+    m_post.add_argument("text")
+    m_post.add_argument("--source", default="cli")
+    m_post.add_argument("--no-wait", action="store_true", help="only queue it; the running server files it")
+    m_recall = msub.add_parser("recall", help="look something up")
+    m_recall.add_argument("query")
+    m_read = msub.add_parser("read", help="print the index, or one file")
+    m_read.add_argument("path", nargs="?")
+    msub.add_parser("process", help="file every post waiting in the inbox")
+    m_sync = msub.add_parser("sync", help="commit a snapshot and push it (run nightly)")
+    m_sync.add_argument("--no-push", action="store_true")
+    msub.add_parser("status", help="library location, size, inbox and git state")
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
@@ -73,14 +140,16 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(_list(cfg))
     elif args.cmd == "ask":
         asyncio.run(_ask(cfg, args.request, args.server))
+    elif args.cmd == "memory":
+        _memory(cfg, args)
     elif args.cmd == "token":
         from .server import ensure_token
 
         print(ensure_token(cfg))
     elif args.cmd == "serve":
-        from .server import Proxy, ensure_token
+        from .server import MemoryServer, Proxy, ensure_token
 
-        proxy = Proxy(cfg)
+        proxy = MemoryServer(cfg) if args.memory_only else Proxy(cfg)
         if args.stdio:
             asyncio.run(proxy.serve_stdio())
         else:

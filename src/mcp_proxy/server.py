@@ -6,8 +6,11 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import os
 import secrets
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -16,6 +19,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from .config import keychain_secret, resolve_secret
 from .discovery import discover
 from .llm import build_backends
+from .memory import Memory
 from .policy import Policy
 from .screen import build_screener
 from .upstream import UpstreamPool
@@ -54,7 +58,12 @@ def build_description(pool: UpstreamPool, policy: Policy) -> str:
 
 class Proxy:
     def __init__(
-        self, cfg: dict[str, Any], pool: UpstreamPool | None = None, backends: Any = None, screener: Any = _UNSET
+        self,
+        cfg: dict[str, Any],
+        pool: UpstreamPool | None = None,
+        backends: Any = None,
+        screener: Any = _UNSET,
+        memory: Any = _UNSET,
     ):
         self.cfg = cfg
         self.policy = Policy(cfg)
@@ -69,11 +78,18 @@ class Proxy:
         if screener is _UNSET:
             screener = build_screener(cfg)
         self.worker = Worker(pool, self.policy, local, remote, cfg, screener=screener)
-        self.mcp = MCPServer(
-            cfg["server"].get("name", "mcp-proxy"),
-            instructions="Use the `forward` tool to act on the user's Mac (music, messages, calendar, printer, ...).",
-        )
+        if memory is _UNSET:
+            memory = Memory(cfg) if (cfg.get("memory") or {}).get("enabled", True) else None
+        self.memory: Memory | None = memory
+        instructions = "Use the `forward` tool to act on the user's Mac (music, messages, calendar, printer, ...)."
+        if self.memory:
+            instructions += (
+                " Use `memory_recall` to look up what the user has told any of their agents, and `memory_post` to"
+                " save lasting facts (traits, preferences, people, plans, project status) for other agents."
+            )
+        self.mcp = MCPServer(cfg["server"].get("name", "mcp-proxy"), instructions=instructions)
         self._registered = False
+        self._memory_registered = False
 
     async def forward(self, request: str, server: str | None = None) -> str:
         """Forward a natural-language task to the worker model on the Mac."""
@@ -87,6 +103,16 @@ class Proxy:
                 self.mcp.remove_tool("forward")
         self.mcp.add_tool(self.forward, name="forward", description=build_description(self.pool, self.policy))
         self._registered = True
+        if self.memory and not self._memory_registered:
+            self.memory.register(self.mcp)
+            self._memory_registered = True
+
+    def start_background(self) -> list[asyncio.Task]:
+        tasks = [asyncio.create_task(self.refresh_forever())]
+        if self.memory:
+            self.memory.library.ensure()
+            tasks.append(asyncio.create_task(self.memory.run_forever()))
+        return tasks
 
     async def refresh_forever(self) -> None:
         while True:
@@ -99,31 +125,74 @@ class Proxy:
     async def serve_stdio(self) -> None:
         async with self.pool:
             self.register()
-            refresher = asyncio.create_task(self.refresh_forever())
+            tasks = self.start_background()
             try:
                 await self.mcp.run_stdio_async()
             finally:
-                refresher.cancel()
+                for t in tasks:
+                    t.cancel()
 
     async def serve_http(self, token: str | None) -> None:
-        import uvicorn
-
-        scfg = self.cfg["server"]
         async with self.pool:
             self.register()
-            app = self.mcp.streamable_http_app(
-                streamable_http_path=scfg["path"],
-                host=scfg["host"],
-                # Funnel rewrites Host to the public *.ts.net name; the bearer token is the gate instead.
-                transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-            )
-            guarded = BearerAuth(app, token) if token else app
-            config = uvicorn.Config(guarded, host=scfg["host"], port=int(scfg["port"]), log_level="info")
-            refresher = asyncio.create_task(self.refresh_forever())
-            try:
-                await uvicorn.Server(config).serve()
-            finally:
-                refresher.cancel()
+            await _serve_http(self.mcp, self.cfg, token, self.start_background)
+
+
+MEMORY_INSTRUCTIONS = (
+    "The user's shared memory library. Use `memory_recall` to look up what the user has told any of their agents,"
+    " `memory_read` to browse it, and `memory_post` to save lasting facts (traits, preferences, people, plans,"
+    " project status) for other agents."
+)
+
+
+class MemoryServer:
+    """Only the memory tools: no MCP discovery, no `forward`, no Ollama. This is what runs on the Pi."""
+
+    def __init__(self, cfg: dict[str, Any], memory: Memory | None = None):
+        self.cfg = cfg
+        self.memory = memory if memory is not None else Memory(cfg)
+        self.mcp = MCPServer(cfg["server"].get("name", "mcp-proxy"), instructions=MEMORY_INSTRUCTIONS)
+        self.memory.register(self.mcp)
+
+    def start_background(self) -> list[asyncio.Task]:
+        self.memory.library.ensure()
+        return [asyncio.create_task(self.memory.run_forever())]
+
+    async def serve_stdio(self) -> None:
+        tasks = self.start_background()
+        try:
+            await self.mcp.run_stdio_async()
+        finally:
+            for t in tasks:
+                t.cancel()
+
+    async def serve_http(self, token: str | None) -> None:
+        await _serve_http(self.mcp, self.cfg, token, self.start_background)
+
+
+def build_http_app(mcp: MCPServer, cfg: dict[str, Any], token: str | None) -> Any:
+    scfg = cfg["server"]
+    app = mcp.streamable_http_app(
+        streamable_http_path=scfg["path"],
+        host=scfg["host"],
+        # Funnel rewrites Host to the public *.ts.net name; the bearer token is the gate instead.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    return BearerAuth(app, token) if token else app
+
+
+async def _serve_http(mcp: MCPServer, cfg: dict[str, Any], token: str | None, start_background: Any) -> None:
+    import uvicorn
+
+    scfg = cfg["server"]
+    config = uvicorn.Config(build_http_app(mcp, cfg, token), host=scfg["host"], port=int(scfg["port"]),
+                            log_level="info")
+    tasks = start_background()
+    try:
+        await uvicorn.Server(config).serve()
+    finally:
+        for t in tasks:
+            t.cancel()
 
 
 class BearerAuth:
@@ -165,6 +234,8 @@ def ensure_token(cfg: dict[str, Any]) -> str:
     token = resolve_secret(acfg.get("token_env"), acfg.get("keychain_service"))
     if token:
         return token
+    if sys.platform != "darwin":
+        return file_token(Path(acfg.get("token_file") or "~/.config/mcp-proxy/token").expanduser())
     service = acfg.get("keychain_service") or "mcp-proxy-token"
     token = secrets.token_urlsafe(32)
     subprocess.run(
@@ -180,4 +251,20 @@ def ensure_token(cfg: dict[str, Any]) -> str:
         service,
         service,
     )
+    return token
+
+
+def file_token(path: Path) -> str:
+    """Read the bearer token from `path`, creating it (mode 0600) on first use. For Linux, which has no keychain."""
+    if path.exists():
+        token = path.read_text().strip()
+        if token:
+            return token
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(token + "\n")
+    os.chmod(path, 0o600)
+    log.warning("generated a new bearer token in %s (print it with: mcp-proxy token)", path)
     return token

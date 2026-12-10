@@ -47,7 +47,9 @@ ALWAYS_LOCAL = ["mac-messages"]
 
 DEFAULTS: dict[str, Any] = {
     "server": {"host": "127.0.0.1", "port": 8765, "path": "/mcp", "name": "mcp-proxy"},
-    "auth": {"token_env": "MCP_PROXY_TOKEN", "keychain_service": "mcp-proxy-token"},
+    # Token lookup: env var, then the macOS keychain; on Linux (the Pi) a 0600 file instead of the keychain.
+    "auth": {"token_env": "MCP_PROXY_TOKEN", "keychain_service": "mcp-proxy-token",
+             "token_file": "~/.config/mcp-proxy/token"},
     "discovery": {
         "sources": ["claude_code", "claude_code_settings", "claude_desktop", "desktop_extensions"],
         "exclude": [],
@@ -88,6 +90,30 @@ DEFAULTS: dict[str, Any] = {
         "connect_timeout": 45,
         "max_output_chars_per_call": 4000,
         "max_output_chars_total": 20000,
+    },
+    # Shared memory library: memory_post / memory_recall / memory_read tools, filed by a librarian model.
+    "memory": {
+        "enabled": True,
+        "path": "~/memory-library",
+        "inbox_scan_seconds": 60,
+        "librarian": {
+            "backend": "hackclub",  # Hack Club AI, so it runs on the Pi; "ollama" runs it on this machine
+            "model": None,  # defaults to the backend's model
+            "max_attempts": 3,
+            "max_note_chars": 16000,
+            "context_chars": 8000,
+        },
+        "recall": {"max_files": 6, "max_chars": 12000},
+        # Every memory_post and memory_recall is screened for prompt injection first (fails closed).
+        # hackclub uses the same model and key as `screening`; ollama runs it on this machine (needs a local
+        # safeguard model, e.g. `ollama pull gpt-oss-safeguard:20b`).
+        "screening": {"backend": "hackclub", "model": None, "timeout": 60},
+        "git": {
+            "remote": "origin",
+            "branch": "main",
+            "author_name": "Librarian",
+            "author_email": "librarian@mcp-proxy.local",
+        },
     },
 }
 
