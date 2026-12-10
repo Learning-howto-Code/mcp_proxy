@@ -105,6 +105,8 @@ def main(argv: list[str] | None = None) -> None:
     mode.add_argument("--http", action="store_true", help="streamable HTTP (default)")
     mode.add_argument("--stdio", action="store_true", help="stdio, for local MCP clients")
     serve.add_argument("--no-auth", action="store_true", help="HTTP without bearer token (localhost only)")
+    serve.add_argument("--memory-only", action="store_true",
+                       help="serve only the memory tools, with no MCP discovery or forward (for the Pi)")
 
     sub.add_parser("list", help="show discovered servers, status and routing")
     sub.add_parser("token", help="print the HTTP bearer token (creates one if missing)")
@@ -145,9 +147,9 @@ def main(argv: list[str] | None = None) -> None:
 
         print(ensure_token(cfg))
     elif args.cmd == "serve":
-        from .server import Proxy, ensure_token
+        from .server import MemoryServer, Proxy, ensure_token
 
-        proxy = Proxy(cfg)
+        proxy = MemoryServer(cfg) if args.memory_only else Proxy(cfg)
         if args.stdio:
             asyncio.run(proxy.serve_stdio())
         else:

@@ -306,16 +306,20 @@ def _meta_value(text: str) -> str:
 
 
 def build_librarian_backend(cfg: dict[str, Any]) -> ChatBackend:
-    """Local Ollama by default, so personal facts stay on this Mac. `backend: hackclub` sends notes off-device."""
+    """Hack Club AI by default, so the librarian runs anywhere (the Pi has no Ollama). `backend: ollama` is opt-in.
+
+    With no Hack Club key there is no fallback: posts wait in the inbox and recall uses keyword matching until a
+    key is set, instead of quietly trying an Ollama that is not there.
+    """
     lcfg = (cfg.get("memory") or {}).get("librarian") or {}
-    which = lcfg.get("backend", "ollama")
-    if which == "hackclub":
-        h = cfg["backends"].get("hackclub") or {}
-        key = resolve_secret(h.get("api_key_env"), h.get("keychain_service"))
-        if key:
-            return ChatBackend("hackclub-librarian", h["base_url"], lcfg.get("model") or h["model"], api_key=key,
-                               timeout=float(lcfg.get("timeout", h.get("timeout", 120))))
-        log.warning("memory.librarian.backend is hackclub but there is no key; using Ollama")
-    o = cfg["backends"]["ollama"]
-    return ChatBackend("ollama-librarian", o["base_url"], lcfg.get("model") or o["model"], private=True,
-                       timeout=float(lcfg.get("timeout", o.get("timeout", 180))))
+    if lcfg.get("backend", "hackclub") == "ollama":
+        o = cfg["backends"]["ollama"]
+        return ChatBackend("ollama-librarian", o["base_url"], lcfg.get("model") or o["model"], private=True,
+                           timeout=float(lcfg.get("timeout", o.get("timeout", 180))))
+    h = cfg["backends"].get("hackclub") or {}
+    key = resolve_secret(h.get("api_key_env"), h.get("keychain_service"))
+    if not key:
+        log.error("no Hack Club AI key (%s): the librarian cannot file posts until one is set", h.get("api_key_env"))
+    return ChatBackend("hackclub-librarian", h.get("base_url", "https://ai.hackclub.com/proxy/v1"),
+                       lcfg.get("model") or h.get("model", "qwen/qwen4-35b-a3b"), api_key=key,
+                       timeout=float(lcfg.get("timeout", h.get("timeout", 120))))

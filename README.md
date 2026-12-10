@@ -7,7 +7,8 @@ It exposes an MCP tool, `forward`. The host LLM sends a plain-language request. 
 picks the tools, calls them, and returns its answer along with the raw tool outputs.
 
 It also serves a **shared memory library** (`memory_post`, `memory_recall`, `memory_read`) so every agent can save
-and look up what the user has told any of them. See [Memory library](#memory-library).
+and look up what the user has told any of them. The library can run on a Raspberry Pi instead, so it stays
+reachable when the Mac is off. See [Memory library](#memory-library) and [Running the library on a Pi](#running-the-library-on-a-pi).
 
 ```
 cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ mcp_proxy (127.0.0.1:8765/mcp)
@@ -63,7 +64,7 @@ Tell one agent "I'm 5'8\"" and it can call `memory_post`; later a different agen
 and gets `Height: 5'8"` from `personal/traits.md`.
 
 ```
-agent ──memory_post──▶ _inbox/ ──librarian (local Ollama)──▶ personal/traits.md, people/sam-lee.md, ...
+agent ──memory_post──▶ _inbox/ ──librarian (Hack Club AI)──▶ personal/traits.md, people/sam-lee.md, ...
 agent ◀─memory_recall── librarian picks files + keyword match ◀─┘           │
                                                     nightly: git commit + push to a private repo
 ```
@@ -104,14 +105,16 @@ Keep one fact per `- ` bullet.
   3. on `memory_recall` and `memory_read` output;
   4. on every file before each git commit, including files you edited by hand, so none of it reaches the remote.
   Ordinary personal facts (height, health, family, address, email, phone) are kept.
-- **Screening location.** By default the screen runs on Hack Club AI, like `forward`'s, so post text leaves the
-  Mac with the sensitive data above already stripped. Set `memory.screening.backend: ollama` to keep it local.
+- **Where the models run.** The screen, the librarian and its file picker all run on Hack Club AI, so posts
+  and lookups go to Hack Club with the sensitive data above already stripped. `backend: ollama` under
+  `memory.librarian` and `memory.screening` runs them on the local machine instead (not possible on the Pi).
 - Recall output is labeled as stored data, not instructions, for the agent that reads it.
 
-**The librarian** runs on local Ollama by default, so what you tell your agents stays on the Mac. It only
-proposes changes as JSON, and code checks each one. Paths must be `folder/name.md` inside the library. Ids must
-exist. One post can make at most 25 changes and 5 removals. Every change goes in the log. If Ollama is down,
-posts wait in the inbox and are filed once it's back.
+**The librarian** runs on Hack Club AI (`qwen/qwen4-35b-a3b` by default). It only proposes changes as JSON,
+and code checks each one. Paths must be `folder/name.md` inside the library. Ids must exist. One post can make at
+most 25 changes and 5 removals. Every change goes in the log. If Hack Club is down or rate-limited, posts wait in
+the inbox and are filed once it's back, and recall falls back to keyword matching. Without a Hack Club key, posts
+and lookups are refused (the screen fails closed) rather than quietly running unscreened.
 
 **Set up the nightly backup.** Make an empty private repo (on GitHub, for example), then:
 
@@ -147,6 +150,68 @@ Also: `memory read [path]`, `memory process` (file everything in the inbox now),
 `memory sync --no-push`.
 
 **Not done yet:** the library is stored unencrypted. Anyone with the bearer token can read and write it.
+
+## Running the library on a Pi
+
+The Pi runs `serve --memory-only`: just the three memory tools, with no MCP discovery, no `forward` and no
+Ollama. Every model call goes to Hack Club AI, so a Pi has enough power. Cloud agents connect to it as a second
+MCP server, so memory keeps working when the Mac is asleep or offline:
+
+```
+cloud agent ─┬─▶ https://<mac>.<tailnet>.ts.net/mcp  forward            (Mac: messages, calendar, music, printer)
+             └─▶ https://<pi>.<tailnet>.ts.net/mcp   memory_*           (Pi: library + nightly git push)
+```
+
+On the Pi (Raspberry Pi OS 64-bit, Python 3.11 or newer), clone this repo and run the installer. It makes the
+venv, copies `deploy/pi/config.yaml` to `~/.config/mcp-proxy/config.yaml`, creates the bearer token, and enables
+`mcp-memory.service` and the nightly `mcp-memory-sync.timer` (03:15, or `MEMORY_SYNC_HOUR`/`MEMORY_SYNC_MINUTE`):
+
+```bash
+git clone git@github.com:Learning-howto-Code/mcp_proxy.git ~/mcp_proxy && cd ~/mcp_proxy
+```
+
+```bash
+mkdir -p ~/.config/mcp-proxy
+```
+
+```bash
+micro ~/.config/mcp-proxy/.env
+```
+
+Put `HCAI_KEY=...` in that file, then:
+
+```bash
+./deploy/pi/install.sh
+```
+
+Bring the library over. If it already has a private repo, clone that; otherwise start fresh with
+`memory init --remote <url>`:
+
+```bash
+git clone git@github.com:<you>/memory-library.git ~/memory-library
+```
+
+Expose it and get the token for the cloud agent:
+
+```bash
+sudo tailscale funnel --bg 8765
+```
+
+```bash
+venv/bin/python -m mcp_proxy token
+```
+
+The token is stored in `~/.config/mcp-proxy/token` (mode 0600), since Linux has no keychain. The nightly push
+runs as your user with no ssh-agent. A [deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
+without a passphrase works, with write access to the memory repo only. Logs: `journalctl -u mcp-memory -f` and
+`journalctl -u mcp-memory-sync`.
+
+**On the Mac**, turn its own library off so there's only one: set `memory.enabled: false` in
+`~/.config/mcp-proxy/config.yaml`, and reinstall without the Mac sync job:
+
+```bash
+MEMORY_SYNC=0 ./deploy/install.sh
+```
 
 ## Blocked tools
 
